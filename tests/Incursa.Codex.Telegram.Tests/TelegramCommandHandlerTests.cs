@@ -1,5 +1,6 @@
 using System.Globalization;
 using Incursa.OpenAI.Codex;
+using Incursa.Codex.Telegram.Configuration;
 using Incursa.Codex.Telegram.Models;
 using Incursa.Codex.Telegram.Options;
 using Incursa.Codex.Telegram.Services;
@@ -11,6 +12,235 @@ namespace Incursa.Codex.Telegram.Tests;
 
 public sealed class TelegramCommandHandlerTests
 {
+    [Fact]
+    public async Task HandleMessageAsync_DuplicateCommandDoesNotCreateAnotherCodexSend()
+    {
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create();
+        harness.SessionManager.Sessions.Add(CreateSession("thread-1", "Demo session", harness.Temp.Path));
+        TelegramConversationScope conversation = new(5555, null);
+        await harness.StateStore.SetActiveSessionIdAsync(conversation, "thread-1", CancellationToken.None);
+        TelegramInboundMessage message = new(
+            1234,
+            conversation.ChatId,
+            "private",
+            "send this once",
+            CommandId: "command:stable-test");
+
+        await harness.Handler.HandleMessageAsync(message, harness.Sender, CancellationToken.None);
+        await harness.Handler.HandleMessageAsync(message, harness.Sender, CancellationToken.None);
+
+        Assert.Single(harness.SessionManager.SendRequests);
+        CodexSupervisionTaskSnapshot task = Assert.Single(await harness.SupervisionLedger.ListTasksAsync(1234, CancellationToken.None));
+        Assert.Equal("thread-1", task.CodexThreadId);
+        Assert.Equal(CodexSupervisionRunState.Running, task.LatestRun!.State);
+        Assert.Equal("command:stable-test", task.LatestRun.CommandId);
+    }
+
+    [Fact]
+    public async Task HandleMessageAsync_HandoffReportsDurableTaskAndProvenance()
+    {
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create();
+        harness.SessionManager.Sessions.Add(CreateSession("thread-1", "Demo session", harness.Temp.Path));
+        TelegramConversationScope conversation = new(5555, null);
+        await harness.StateStore.SetActiveSessionIdAsync(conversation, "thread-1", CancellationToken.None);
+
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", "send this", CommandId: "command:handoff-test"),
+            harness.Sender,
+            CancellationToken.None);
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", "/handoff"),
+            harness.Sender,
+            CancellationToken.None);
+
+        SentTelegramMessage handoff = Assert.Single(harness.Sender.Sent);
+        Assert.Contains("Codex handoff", handoff.Text);
+        Assert.Contains("Task: task:", handoff.Text);
+        Assert.Contains("Run state: Running", handoff.Text);
+        Assert.Contains("Codex thread: thread-1", handoff.Text);
+        Assert.Contains("Command: command:handoff-test", handoff.Text);
+        Assert.Contains("bounded context handoff", handoff.Text);
+    }
+
+    [Fact]
+    public async Task HandleMessageAsync_TaskCreatesOwnedWorkspaceAndStatusResolvesIt()
+    {
+        using TemporaryDirectory workspaceTemp = TemporaryDirectory.Create();
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create(
+            taskWorkspaceManager: new FakeCodexTaskWorkspaceManager(workspaceTemp.CreateDirectory("worktrees")));
+        string projectPath = harness.Temp.CreateDirectory("repo");
+        harness.ProjectCatalog.Projects.Add(new CodexProjectCatalogRecord
+        {
+            WorkingDirectory = projectPath,
+            AddedAt = DateTimeOffset.Parse("2026-05-04T00:00:00Z", CultureInfo.InvariantCulture),
+        });
+        TelegramConversationScope conversation = new(5555, null);
+        await harness.StateStore.SetActiveProjectWorkingDirectoryAsync(conversation, projectPath, CancellationToken.None);
+
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", "/task new Fix login | main"),
+            harness.Sender,
+            CancellationToken.None);
+
+        SentTelegramMessage created = Assert.Single(harness.Sender.Sent);
+        Assert.Contains("Task workspace created", created.Text);
+        Assert.Contains("Branch: codex/task/", created.Text);
+        Assert.Contains("Development port:", created.Text);
+        Assert.Contains("Database namespace:", created.Text);
+        CreateCodexSessionRequest sessionRequest = Assert.Single(harness.SessionManager.CreateRequests);
+        Assert.Equal("Fix login", sessionRequest.Name);
+        Assert.NotEqual(projectPath, sessionRequest.WorkingDirectory);
+        Assert.Contains("worktrees", sessionRequest.WorkingDirectory, StringComparison.Ordinal);
+
+        CodexSupervisionTaskSnapshot task = Assert.Single(await harness.SupervisionLedger.ListTasksAsync(1234, CancellationToken.None));
+        Assert.Equal(sessionRequest.WorkingDirectory, harness.TaskWorkspaceManager!.Records.Single().WorktreePath);
+        Assert.Equal("thread-1", task.CodexThreadId);
+
+        harness.Sender.Sent.Clear();
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", "/task status"),
+            harness.Sender,
+            CancellationToken.None);
+
+        SentTelegramMessage status = Assert.Single(harness.Sender.Sent);
+        Assert.Contains($"Task: {task.TaskId}", status.Text);
+        Assert.Contains("Workspace state: Provisioned", status.Text);
+        Assert.Contains("Worktree:", status.Text);
+
+        harness.Sender.Sent.Clear();
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", $"/task release {task.TaskId} confirm"),
+            harness.Sender,
+            CancellationToken.None);
+
+        Assert.Contains("Workspace state: Released", Assert.Single(harness.Sender.Sent).Text);
+        Assert.Null(await harness.StateStore.GetActiveSessionIdAsync(conversation, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task HandleMessageAsync_TaskReleaseRequiresStoppedSession()
+    {
+        using TemporaryDirectory workspaceTemp = TemporaryDirectory.Create();
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create(
+            taskWorkspaceManager: new FakeCodexTaskWorkspaceManager(workspaceTemp.CreateDirectory("worktrees")));
+        string projectPath = harness.Temp.CreateDirectory("repo");
+        harness.ProjectCatalog.Projects.Add(new CodexProjectCatalogRecord
+        {
+            WorkingDirectory = projectPath,
+            AddedAt = DateTimeOffset.Parse("2026-05-04T00:00:00Z", CultureInfo.InvariantCulture),
+        });
+        TelegramConversationScope conversation = new(5555, null);
+        await harness.StateStore.SetActiveProjectWorkingDirectoryAsync(conversation, projectPath, CancellationToken.None);
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", "/task new Running task"),
+            harness.Sender,
+            CancellationToken.None);
+
+        CodexSupervisionTaskSnapshot task = Assert.Single(await harness.SupervisionLedger.ListTasksAsync(1234, CancellationToken.None));
+        int sessionIndex = harness.SessionManager.Sessions.FindIndex(session => session.Id == task.CodexThreadId);
+        harness.SessionManager.Sessions[sessionIndex] = harness.SessionManager.Sessions[sessionIndex] with { Status = CodexSessionStatus.Running };
+        harness.Sender.Sent.Clear();
+
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", $"/task discard {task.TaskId} confirm"),
+            harness.Sender,
+            CancellationToken.None);
+
+        Assert.Contains("Stop the task session first", Assert.Single(harness.Sender.Sent).Text);
+        Assert.Equal(CodexTaskWorkspaceState.Provisioned, harness.TaskWorkspaceManager!.Records.Single().State);
+    }
+
+    [Fact]
+    public async Task HandleMessageAsync_PairApprovesOnlyPrivateBrowserSession()
+    {
+        FakeBrowserPairingStore pairing = new("ABCD2345EFGH");
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create(browserPairingStore: pairing);
+
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, 5555, "private", "/pair ABCD2345EFGH"),
+            harness.Sender,
+            CancellationToken.None);
+
+        Assert.Equal(1234, pairing.ApprovedUserId);
+        Assert.Contains("Browser pairing approved", Assert.Single(harness.Sender.Sent).Text);
+
+        harness.Sender.Sent.Clear();
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, -1005555, "supergroup", "/pair ABCD2345EFGH"),
+            harness.Sender,
+            CancellationToken.None);
+
+        Assert.Contains("private chat", Assert.Single(harness.Sender.Sent).Text);
+        Assert.Equal(1, pairing.ApprovalCount);
+    }
+
+    [Fact]
+    public async Task HandleMessageAsync_TaskRecipeIsSnapshottedAndAppliedToSessionContext()
+    {
+        CodexTaskRecipeSnapshot recipe = new(
+            "review-branch",
+            "7",
+            "Review branch",
+            "Review the branch and report evidence.",
+            "base policy",
+            "developer policy",
+            "model-x",
+            "high",
+            ["Findings"],
+            ["task-workspaces"]);
+        using TemporaryDirectory workspaceTemp = TemporaryDirectory.Create();
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create(
+            taskWorkspaceManager: new FakeCodexTaskWorkspaceManager(workspaceTemp.CreateDirectory("worktrees")),
+            recipeCatalog: new FakeRecipeCatalog(recipe));
+        string projectPath = harness.Temp.CreateDirectory("repo");
+        harness.ProjectCatalog.Projects.Add(new CodexProjectCatalogRecord
+        {
+            WorkingDirectory = projectPath,
+            AddedAt = DateTimeOffset.Parse("2026-05-04T00:00:00Z", CultureInfo.InvariantCulture),
+        });
+        TelegramConversationScope conversation = new(5555, null);
+        await harness.StateStore.SetActiveProjectWorkingDirectoryAsync(conversation, projectPath, CancellationToken.None);
+
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", "/task new Review | main | review-branch"),
+            harness.Sender,
+            CancellationToken.None);
+
+        CreateCodexSessionRequest sessionRequest = Assert.Single(harness.SessionManager.CreateRequests);
+        Assert.Equal(recipe, sessionRequest.Recipe);
+        CodexSupervisionTaskSnapshot task = Assert.Single(await harness.SupervisionLedger.ListTasksAsync(1234, CancellationToken.None));
+        Assert.Equal("review-branch", task.RecipeId);
+        Assert.Equal("7", task.RecipeVersion);
+    }
+
+    [Fact]
+    public async Task HandleMessageAsync_TaskCreationFailsClosedWhenWorkerIsDraining()
+    {
+        using TemporaryDirectory workspaceTemp = TemporaryDirectory.Create();
+        FakeWorkerRegistry worker = new() { Draining = true };
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create(
+            taskWorkspaceManager: new FakeCodexTaskWorkspaceManager(workspaceTemp.CreateDirectory("worktrees")),
+            workerRegistry: worker);
+        string projectPath = harness.Temp.CreateDirectory("repo");
+        harness.ProjectCatalog.Projects.Add(new CodexProjectCatalogRecord
+        {
+            WorkingDirectory = projectPath,
+            AddedAt = DateTimeOffset.UtcNow,
+        });
+        TelegramConversationScope conversation = new(5555, null);
+        await harness.StateStore.SetActiveProjectWorkingDirectoryAsync(conversation, projectPath, CancellationToken.None);
+
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", "/task new Blocked task"),
+            harness.Sender,
+            CancellationToken.None);
+
+        Assert.Contains("capacity", Assert.Single(harness.Sender.Sent).Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(harness.SessionManager.CreateRequests);
+        Assert.Empty(harness.TaskWorkspaceManager!.Records);
+        Assert.Empty(worker.ActiveTaskIds);
+    }
+
     [Fact]
     public async Task HandleMessageAsync_IgnoresUnauthorizedNonWhoamiMessages()
     {
@@ -283,7 +513,7 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         Assert.Equal("transcribed text", Assert.Single(harness.SessionManager.SendRequests));
-        Assert.Contains("Here's what I transcribed:", Assert.Single(harness.Sender.Sent).Text);
+        Assert.Contains("Transcription complete", Assert.Single(harness.Sender.Edited).Text);
     }
 
     [Fact]
@@ -579,13 +809,49 @@ public sealed class TelegramCommandHandlerTests
             harness.Sender,
             CancellationToken.None);
 
-        SentTelegramMessage card = Assert.Single(harness.Sender.Sent);
+        SentTelegramMessage card = Assert.Single(harness.Sender.Sent, sent => sent.Text.Contains("Input ready", StringComparison.Ordinal));
         Assert.Contains("Input ready", card.Text);
         Assert.Contains("transcribed bundle text", card.Text);
         Assert.Equal(
             ["Send now", "Add more", "Clear", "Cancel"],
             card.Buttons!.SelectMany(row => row.Select(button => button.Text)).ToArray());
         Assert.Empty(harness.SessionManager.SendRequests);
+    }
+
+    [Fact]
+    public async Task HandleCallbackAsync_BundleSendTransitionsLiveCardToButtonlessTerminalState()
+    {
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create(
+            inputOptionsOverride: new TelegramInputOptions
+            {
+                DefaultCaptureMode = TelegramInputCaptureMode.BundleAlways,
+            });
+        TelegramConversationScope conversation = new(5555, null);
+        harness.SessionManager.Sessions.Add(CreateSession("thread-1", "Demo session", harness.Temp.Path));
+        await harness.StateStore.SetActiveSessionIdAsync(conversation, "thread-1", CancellationToken.None);
+
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", "send this bundle", SourceMessageId: 30),
+            harness.Sender,
+            CancellationToken.None);
+
+        SentTelegramMessage card = Assert.Single(harness.Sender.Sent);
+        string sendCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Send now").CallbackData;
+
+        await harness.Handler.HandleCallbackAsync(
+            new TelegramInboundCallback("bundle-send", 1234, conversation.ChatId, "private", sendCallback, SourceMessageId: 1),
+            harness.Sender,
+            CancellationToken.None);
+
+        Assert.Contains(harness.Sender.Edited, edited =>
+            edited.Text == "Bundle submitted"
+            && edited.Buttons is not null
+            && edited.Buttons.Count == 0);
+        Assert.Contains(harness.Sender.Edited, edited =>
+            edited.Text == "Sent to Codex"
+            && edited.Buttons is not null
+            && edited.Buttons.Count == 0);
+        Assert.Equal("send this bundle", Assert.Single(harness.SessionManager.SendRequests));
     }
 
     [Fact]
@@ -625,8 +891,55 @@ public sealed class TelegramCommandHandlerTests
         TelegramInputBundle completed = Assert.Single(await harness.InputBundleStore.ListAsync(conversation, CancellationToken.None));
         Assert.Equal(TelegramInputBundleStatus.Sent, completed.Status);
         Assert.Contains(harness.Sender.Edited, edited =>
-            edited.Text.Contains("Bundle sent to Codex", StringComparison.Ordinal)
-            && edited.Text.Contains("Live updates will stream here", StringComparison.Ordinal));
+            edited.Text.Equals("Sent to Codex", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ProcessDueInputBundleAsync_MissingRolloutReplacesSessionAndRetries()
+    {
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create(
+            inputOptionsOverride: new TelegramInputOptions
+            {
+                DefaultCaptureMode = TelegramInputCaptureMode.BundleAlways,
+                AutoDispatchAfterSeconds = 5,
+            });
+        TelegramConversationScope conversation = new(5555, null);
+        string projectPath = harness.Temp.CreateDirectory("repo");
+        harness.ProjectCatalog.Projects.Add(new CodexProjectCatalogRecord
+        {
+            WorkingDirectory = projectPath,
+            AddedAt = DateTimeOffset.Parse("2026-05-04T00:00:00Z"),
+        });
+        harness.SessionManager.Sessions.Add(CreateSession("thread-stale", "Stale session", projectPath));
+        harness.SessionManager.SendExceptions.Enqueue(new InvalidOperationException("no rollout found for thread id thread-stale"));
+        await harness.StateStore.SetActiveProjectWorkingDirectoryAsync(conversation, projectPath, CancellationToken.None);
+        await harness.StateStore.SetActiveSessionIdAsync(conversation, "thread-stale", CancellationToken.None);
+
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", "retry after rollout loss"),
+            harness.Sender,
+            CancellationToken.None);
+
+        TelegramInputBundle bundle = Assert.Single(await harness.InputBundleStore.ListAsync(conversation, CancellationToken.None));
+        await MarkBundleIdleAsync(harness, bundle, secondsAgo: 10);
+
+        Assert.True(await harness.Handler.ProcessDueInputBundleAsync(harness.Sender, CancellationToken.None));
+
+        Assert.Equal("thread-1", await harness.StateStore.GetActiveSessionIdAsync(conversation, CancellationToken.None));
+        Assert.Equal(projectPath, Assert.Single(harness.SessionManager.CreateRequests).WorkingDirectory);
+        Assert.Equal(["thread-1"], harness.SessionManager.SendSessionIds);
+        Assert.Equal("retry after rollout loss", Assert.Single(harness.SessionManager.SendRequests));
+        TelegramInputBundle completed = Assert.Single(await harness.InputBundleStore.ListAsync(conversation, CancellationToken.None));
+        Assert.Equal(TelegramInputBundleStatus.Sent, completed.Status);
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("could not be resumed", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Edited, edited => edited.Text.Equals("Sent to Codex", StringComparison.Ordinal));
+
+        IReadOnlyList<CodexSupervisionRecoverySnapshot> recoveries =
+            await harness.SupervisionLedger.ListRecoveryActionsAsync(1234, CancellationToken.None);
+        Assert.Equal(2, recoveries.Count);
+        Assert.All(recoveries, recovery => Assert.Equal("replace_unreadable_thread", recovery.ActionKind));
+        Assert.Contains(recoveries, recovery => recovery.State == CodexSupervisionRecoveryState.Requested);
+        Assert.Contains(recoveries, recovery => recovery.State == CodexSupervisionRecoveryState.Applied);
     }
 
     [Fact]
@@ -1026,18 +1339,49 @@ public sealed class TelegramCommandHandlerTests
             harness.Sender,
             CancellationToken.None);
 
-        SentTelegramMessage sent = Assert.Single(harness.Sender.Sent);
-        Assert.Contains("/projects", sent.Text);
-        Assert.Contains("/sessions", sent.Text);
-        Assert.Contains("/model", sent.Text);
-        Assert.Contains("/version", sent.Text);
-        Assert.Contains("/queue", sent.Text);
-        Assert.Contains("/debug", sent.Text);
-        Assert.Contains("/output", sent.Text);
-        Assert.Contains("/turn", sent.Text);
-        Assert.Contains("/outbound", sent.Text);
-        Assert.Contains("configured OpenAI transcription model", sent.Text);
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/projects", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/sessions", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/model", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/version", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/queue", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/debug", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/output", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/turn", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/outbound", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("configured OpenAI transcription model", StringComparison.Ordinal));
+        SentTelegramMessage sent = Assert.Single(harness.Sender.Sent, message => message.Buttons is not null);
         Assert.Equal(["Sessions", "Projects", "Help"], FlattenButtonLabels(sent));
+    }
+
+    [Fact]
+    public async Task RepositoryModeCreatesPlainTextSessionsAtConfiguredRootAndRejectsOtherRoots()
+    {
+        using TemporaryDirectory repository = TemporaryDirectory.Create();
+        using TemporaryDirectory state = TemporaryDirectory.Create();
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create(
+            codexOptionsOverride: new CodexTelegramOptions
+            {
+                Mode = CodexTelegramMode.Repository,
+                RepositoryRoot = repository.Path,
+                RepositoryDisplayLabel = "Docs repository",
+                Workspace = new CodexWorkspaceOptions { DataRoot = state.Path, WorkspaceRoots = [repository.Path] },
+            });
+
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, 5555, "private", "show me the README"),
+            harness.Sender,
+            CancellationToken.None);
+
+        CreateCodexSessionRequest created = Assert.Single(harness.SessionManager.CreateRequests);
+        Assert.Equal(repository.Path, created.WorkingDirectory);
+
+        harness.SessionManager.Sessions.Add(CreateSession("other", "Other", Path.Combine(harness.Temp.Path, "other-repo")));
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, 5555, "private", "/use other"),
+            harness.Sender,
+            CancellationToken.None);
+
+        Assert.Contains("another repository", harness.Sender.Sent[^1].Text, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -1143,7 +1487,23 @@ public sealed class TelegramCommandHandlerTests
         SentTelegramMessage sent = Assert.Single(harness.Sender.Sent);
         Assert.Contains("Output mode set to FinalOnly.", sent.Text);
         Assert.Contains("Output mode: FinalOnly", sent.Text);
-        Assert.Equal(["Verbose", "LiveCard", "FinalOnly", "Reset"], FlattenButtonLabels(sent));
+        Assert.Equal(["Compact", "Verbose", "LiveCard", "Balanced", "FinalOnly", "Reset"], FlattenButtonLabels(sent));
+    }
+
+    [Fact]
+    public async Task HandleMessageAsync_OutputModeCommandAcceptsBalancedMilestonesAlias()
+    {
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create();
+
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, 5555, "private", "/output mode milestones"),
+            harness.Sender,
+            CancellationToken.None);
+
+        Assert.Equal(TelegramOutputPresentationMode.Balanced, harness.OutputModeState.CurrentMode);
+        SentTelegramMessage sent = Assert.Single(harness.Sender.Sent);
+        Assert.Contains("Output mode set to Balanced.", sent.Text);
+        Assert.Contains("Balanced: concise milestones plus sparse still-working pulses", sent.Text);
     }
 
     [Fact]
@@ -1580,7 +1940,8 @@ public sealed class TelegramCommandHandlerTests
 
         Assert.False(File.Exists(audioPath));
         Assert.Equal("transcribed text", Assert.Single(harness.SessionManager.SendRequests));
-        Assert.Contains("Here's what I transcribed:", Assert.Single(harness.Sender.Sent).Text);
+        Assert.Contains("Transcribing voice message", Assert.Single(harness.Sender.Sent).Text);
+        Assert.Contains("Transcription complete", Assert.Single(harness.Sender.Edited).Text);
     }
 
     [Fact]
@@ -1614,8 +1975,15 @@ public sealed class TelegramCommandHandlerTests
         Assert.Equal("transcribed text", Assert.Single(harness.SessionManager.SendRequests));
         Assert.Collection(
             harness.Sender.Sent,
-            sent => Assert.Contains("Here's what I transcribed:", sent.Text),
+            sent => Assert.Contains("Transcribing voice message", sent.Text),
             sent => Assert.Contains("could not be resumed", sent.Text));
+        Assert.Contains("Transcription complete", Assert.Single(harness.Sender.Edited).Text);
+        IReadOnlyList<CodexSupervisionRecoverySnapshot> recoveries =
+            await harness.SupervisionLedger.ListRecoveryActionsAsync(1234, CancellationToken.None);
+        Assert.Equal(2, recoveries.Count);
+        Assert.All(recoveries, recovery => Assert.Equal("replace_unreadable_thread", recovery.ActionKind));
+        Assert.Contains(recoveries, recovery => recovery.State == CodexSupervisionRecoveryState.Requested);
+        Assert.Contains(recoveries, recovery => recovery.State == CodexSupervisionRecoveryState.Applied);
     }
 
     [Fact]
@@ -1632,7 +2000,8 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         Assert.False(File.Exists(failureAudioPath));
-        Assert.Contains("Audio transcription failed: speech unavailable", Assert.Single(failureHarness.Sender.Sent).Text);
+        Assert.Contains("Transcribing voice message", Assert.Single(failureHarness.Sender.Sent).Text);
+        Assert.Contains("Audio transcription failed: speech unavailable", Assert.Single(failureHarness.Sender.Edited).Text);
         Assert.Empty(failureHarness.SessionManager.SendRequests);
 
         using CommandHandlerHarness emptyHarness = CommandHandlerHarness.Create();
@@ -1646,8 +2015,60 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         Assert.False(File.Exists(emptyAudioPath));
-        Assert.Contains("couldn't transcribe", Assert.Single(emptyHarness.Sender.Sent).Text);
+        Assert.Contains("Transcribing voice message", Assert.Single(emptyHarness.Sender.Sent).Text);
+        Assert.Contains("couldn't transcribe", Assert.Single(emptyHarness.Sender.Edited).Text);
         Assert.Empty(emptyHarness.SessionManager.SendRequests);
+    }
+
+    [Fact]
+    public async Task HandleMessageAsync_AudioUsesOneLiveCardWhileTranscriptionIsRunning()
+    {
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create();
+        string projectPath = harness.Temp.CreateDirectory("repo");
+        string audioPath = Path.Combine(harness.Temp.Path, "voice.ogg");
+        await File.WriteAllBytesAsync(audioPath, [1, 2, 3]);
+        TelegramConversationScope conversation = new(5555, null);
+        harness.ProjectCatalog.Projects.Add(new CodexProjectCatalogRecord
+        {
+            WorkingDirectory = projectPath,
+            AddedAt = DateTimeOffset.Parse("2026-05-04T00:00:00Z"),
+        });
+        await harness.StateStore.SetActiveProjectWorkingDirectoryAsync(conversation, projectPath, CancellationToken.None);
+        harness.AudioTranscription.Pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task handleTask = harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", null, AudioFilePath: audioPath),
+            harness.Sender,
+            CancellationToken.None);
+
+        await WaitUntilAsync(() => harness.Sender.Sent.Count == 1);
+        await Task.Delay(TimeSpan.FromSeconds(2.1));
+        Assert.Contains(harness.Sender.Edited, edited => edited.Text.Contains("Transcribing voice message", StringComparison.Ordinal));
+
+        harness.AudioTranscription.Pending!.SetResult("long-running transcript");
+        await handleTask;
+
+        Assert.Contains(harness.Sender.Edited, edited => edited.Text.Contains("Transcription complete", StringComparison.Ordinal));
+        Assert.Equal("long-running transcript", Assert.Single(harness.SessionManager.SendRequests));
+    }
+
+    [Fact]
+    public async Task OpenAiCredentialSetup_DeletesAndSavesOnlyPrivateChatKey()
+    {
+        using TemporaryDirectory temp = TemporaryDirectory.Create();
+        LocalSettingsStore settings = LocalSettingsStore.Load(Path.Combine(temp.Path, "appsettings.Local.json"));
+        OpenAiCredentialSetupService setup = new(settings, NullLogger<OpenAiCredentialSetupService>.Instance);
+        TestTelegramBotMessageSender sender = new() { DeleteSucceeds = true };
+        string apiKey = "test-key-that-is-never-logged-" + new string('x', 16);
+
+        setup.Begin(1234, 5555);
+        Assert.False(await setup.TryHandlePendingMessageAsync(1234, 5555, "supergroup", 42, apiKey, sender, CancellationToken.None));
+        Assert.Empty(sender.DeletedMessageIds);
+
+        Assert.True(await setup.TryHandlePendingMessageAsync(1234, 5555, "private", 42, apiKey, sender, CancellationToken.None));
+        Assert.Equal([42], sender.DeletedMessageIds);
+        Assert.Contains("configured", Assert.Single(sender.Sent).Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(apiKey, LocalSettingsStore.Load(settings.FilePath).GetOpenAiApiKeyForRuntime());
     }
 
     [Fact]
@@ -1951,7 +2372,9 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         Assert.Contains("Demo session", Assert.Single(statusHarness.Sender.Sent).Text);
-        Assert.Contains("Status: idle", statusHarness.Sender.Sent.Single().Text);
+        Assert.Contains("Active: no", statusHarness.Sender.Sent.Single().Text);
+        Assert.Contains("Queue: 0 pending", statusHarness.Sender.Sent.Single().Text);
+        Assert.Contains("Mode: LiveCard", statusHarness.Sender.Sent.Single().Text);
         AssertCompactUsageSummary(statusHarness.Sender.Sent.Single().Text);
 
         using CommandHandlerHarness closeoutHarness = CommandHandlerHarness.Create();
@@ -1976,7 +2399,7 @@ public sealed class TelegramCommandHandlerTests
         string closeoutStatus = Assert.Single(closeoutHarness.Sender.Sent).Text;
         Assert.Contains("Last turn: completed", closeoutStatus);
         Assert.Contains("warning", closeoutStatus);
-        Assert.Contains("Closeout: Codex streamed assistant text", closeoutStatus);
+        Assert.DoesNotContain("Closeout:", closeoutStatus);
 
         using CommandHandlerHarness cachedMissHarness = CommandHandlerHarness.Create();
         cachedMissHarness.SessionManager.Sessions.Add(CreateSession("thread-1", "Demo session", cachedMissHarness.Temp.Path));
@@ -2136,8 +2559,8 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         SentTelegramMessage sent = Assert.Single(harness.Sender.Sent);
-        Assert.Contains("Queued prompts:", sent.Text);
-        Assert.Contains("id aaaaaaaa", sent.Text);
+        Assert.Contains("Queue: 1 pending", sent.Text);
+        Assert.Contains("1. aaaaaaaa", sent.Text);
         Assert.Contains("first line second line", sent.Text);
         Assert.DoesNotContain("other topic", sent.Text);
         Assert.Equal(["Send now", "Edit", "Delete", "Sessions", "Projects", "Help"], FlattenButtonLabels(sent));
@@ -2158,7 +2581,7 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         SentTelegramMessage sent = Assert.Single(harness.Sender.Sent);
-        Assert.Contains("Queued prompts:", sent.Text);
+        Assert.Contains("Queue: 1 pending", sent.Text);
         Assert.Contains("queued text", sent.Text);
     }
 
@@ -2462,11 +2885,9 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         Assert.Equal(["Opening menu.", "Opening menu.", "Opening menu."], harness.Sender.CallbackAnswers.Select(answer => answer.Text));
-        Assert.Collection(
-            harness.Sender.Sent,
-            sent => Assert.Contains("Demo session", sent.Text),
-            sent => Assert.Contains("Commands:", sent.Text),
-            sent => Assert.Equal("Unsupported navigation action.", sent.Text));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("Demo session", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("Commands:", StringComparison.Ordinal));
+        Assert.Equal("Unsupported navigation action.", harness.Sender.Sent[^1].Text);
     }
 
     [Fact]
@@ -2823,6 +3244,11 @@ public sealed class TelegramCommandHandlerTests
             TestTelegramOutputModeState outputModeState,
             TelegramDebugTraceStore traceStore,
             CodexSessionEventLog eventLog,
+            CodexSupervisionLedger supervisionLedger,
+            FakeCodexTaskWorkspaceManager? taskWorkspaceManager,
+            ITelegramMiniAppBrowserPairingStore? browserPairingStore,
+            ICodexTaskRecipeCatalog? recipeCatalog,
+            ICodexWorkerRegistry? workerRegistry,
             FakeTelegramForumTopicService topicService,
             FakeAudioTranscriptionService audioTranscription,
             TestTelegramBotMessageSender sender,
@@ -2843,6 +3269,11 @@ public sealed class TelegramCommandHandlerTests
             OutputModeState = outputModeState;
             TraceStore = traceStore;
             EventLog = eventLog;
+            SupervisionLedger = supervisionLedger;
+            TaskWorkspaceManager = taskWorkspaceManager;
+            BrowserPairingStore = browserPairingStore;
+            RecipeCatalog = recipeCatalog;
+            WorkerRegistry = workerRegistry;
             TopicService = topicService;
             AudioTranscription = audioTranscription;
             Sender = sender;
@@ -2879,6 +3310,16 @@ public sealed class TelegramCommandHandlerTests
 
         public CodexSessionEventLog EventLog { get; }
 
+        public CodexSupervisionLedger SupervisionLedger { get; }
+
+        public FakeCodexTaskWorkspaceManager? TaskWorkspaceManager { get; }
+
+        public ITelegramMiniAppBrowserPairingStore? BrowserPairingStore { get; }
+
+        public ICodexTaskRecipeCatalog? RecipeCatalog { get; }
+
+        public ICodexWorkerRegistry? WorkerRegistry { get; }
+
         public FakeTelegramForumTopicService TopicService { get; }
 
         public FakeAudioTranscriptionService AudioTranscription { get; }
@@ -2890,7 +3331,12 @@ public sealed class TelegramCommandHandlerTests
         public static CommandHandlerHarness Create(
             TelegramBotOptions? botOptions = null,
             TelegramInputOptions? inputOptionsOverride = null,
-            TimeSpan? steerStartTimeout = null)
+            TimeSpan? steerStartTimeout = null,
+            CodexTelegramOptions? codexOptionsOverride = null,
+            FakeCodexTaskWorkspaceManager? taskWorkspaceManager = null,
+            ITelegramMiniAppBrowserPairingStore? browserPairingStore = null,
+            ICodexTaskRecipeCatalog? recipeCatalog = null,
+            ICodexWorkerRegistry? workerRegistry = null)
         {
             TemporaryDirectory temp = TemporaryDirectory.Create();
             IOptions<CodexTelegramOptions> codexOptions = Microsoft.Extensions.Options.Options.Create(new CodexTelegramOptions
@@ -2901,6 +3347,10 @@ public sealed class TelegramCommandHandlerTests
                     WorkspaceRoots = [temp.Path],
                 },
             });
+            if (codexOptionsOverride is not null)
+            {
+                codexOptions = Microsoft.Extensions.Options.Options.Create(codexOptionsOverride);
+            }
 
             FakeCodexSessionManager sessionManager = new();
             FakeCodexAccountUsageService accountUsage = new();
@@ -2925,6 +3375,7 @@ public sealed class TelegramCommandHandlerTests
                 codexOptions,
                 Microsoft.Extensions.Options.Options.Create(new TelegramDebugTraceOptions()));
             CodexSessionEventLog eventLog = new(Microsoft.Extensions.Options.Options.Create(new TelegramOutputOptions()));
+            CodexSupervisionLedger supervisionLedger = new(codexOptions, TimeProvider.System);
             TelegramAttachmentStore attachmentStore = new(codexOptions);
             FakeTurnExecutionCoordinator turnCoordinator = new();
             TelegramCodexBotCommandHandler handler = new(
@@ -2957,13 +3408,23 @@ public sealed class TelegramCommandHandlerTests
                 }),
                 inputOptions,
                 NullLogger<TelegramCodexBotCommandHandler>.Instance,
-                steerStartTimeout);
+                steerStartTimeout,
+                codexOptions: codexOptions,
+                supervisionLedger: supervisionLedger,
+                taskWorkspaceManager: taskWorkspaceManager,
+                browserPairingStore: browserPairingStore,
+                recipeCatalog: recipeCatalog,
+                workerRegistry: workerRegistry);
 
-            return new CommandHandlerHarness(temp, sessionManager, accountUsage, projectCatalog, stateStore, outboundQueue, turnCoordinator, turnOutputRelay, inputBundleStore, typingIndicatorRegistry, turnReactionRegistry, debugPreambleMode, outputModeState, traceStore, eventLog, topicService, audioTranscription, sender, handler);
+            return new CommandHandlerHarness(temp, sessionManager, accountUsage, projectCatalog, stateStore, outboundQueue, turnCoordinator, turnOutputRelay, inputBundleStore, typingIndicatorRegistry, turnReactionRegistry, debugPreambleMode, outputModeState, traceStore, eventLog, supervisionLedger, taskWorkspaceManager, browserPairingStore, recipeCatalog, workerRegistry, topicService, audioTranscription, sender, handler);
         }
 
+
         public void Dispose()
-            => Temp.Dispose();
+        {
+            SupervisionLedger.Dispose();
+            Temp.Dispose();
+        }
     }
 
     private sealed class FakeCodexSessionManager : ICodexSessionManager
@@ -3186,6 +3647,154 @@ public sealed class TelegramCommandHandlerTests
         }
     }
 
+    private sealed class FakeCodexTaskWorkspaceManager : ICodexTaskWorkspaceManager
+    {
+        private readonly string _worktreeRoot;
+
+        public FakeCodexTaskWorkspaceManager(string worktreeRoot)
+        {
+            _worktreeRoot = Path.GetFullPath(worktreeRoot);
+        }
+
+        public List<CodexTaskWorkspaceRecord> Records { get; } = [];
+
+        public Task<CodexTaskWorkspaceRecord> CreateAsync(
+            string taskId,
+            string repositoryRoot,
+            string? baseRef,
+            CancellationToken cancellationToken)
+        {
+            CodexTaskWorkspaceRecord? existing = Records.FirstOrDefault(record =>
+                record.TaskId == taskId && record.State == CodexTaskWorkspaceState.Provisioned);
+            if (existing is not null)
+            {
+                return Task.FromResult(existing);
+            }
+
+            string suffix = taskId.Replace(':', '-');
+            string worktreePath = Path.Combine(_worktreeRoot, suffix);
+            Directory.CreateDirectory(worktreePath);
+            DateTimeOffset now = DateTimeOffset.Parse("2026-05-06T12:00:00Z", CultureInfo.InvariantCulture);
+            CodexTaskWorkspaceRecord record = new(
+                $"workspace:{suffix}",
+                taskId,
+                Path.GetFullPath(repositoryRoot),
+                worktreePath,
+                $"codex/task/{suffix}",
+                $"codex_task_{suffix}",
+                43123,
+                CodexTaskWorkspaceState.Provisioned,
+                now,
+                now);
+            Records.Add(record);
+            return Task.FromResult(record);
+        }
+
+        public Task<CodexTaskWorkspaceRecord?> GetAsync(string taskId, CancellationToken cancellationToken)
+            => Task.FromResult<CodexTaskWorkspaceRecord?>(Records.LastOrDefault(record => record.TaskId == taskId));
+
+        public Task<IReadOnlyList<CodexTaskWorkspaceRecord>> ListAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<CodexTaskWorkspaceRecord>>(Records.ToArray());
+
+        public Task<CodexTaskWorkspaceRecord?> ReleaseAsync(string taskId, bool discardChanges, CancellationToken cancellationToken)
+        {
+            int index = Records.FindLastIndex(record => record.TaskId == taskId && record.State == CodexTaskWorkspaceState.Provisioned);
+            if (index < 0)
+            {
+                return Task.FromResult<CodexTaskWorkspaceRecord?>(Records.LastOrDefault(record => record.TaskId == taskId));
+            }
+
+            CodexTaskWorkspaceRecord released = Records[index] with
+            {
+                State = CodexTaskWorkspaceState.Released,
+                OutcomeCode = discardChanges ? "released_discarded" : "released_clean",
+                ReleasedAt = DateTimeOffset.Parse("2026-05-06T12:01:00Z", CultureInfo.InvariantCulture),
+            };
+            Records[index] = released;
+            return Task.FromResult<CodexTaskWorkspaceRecord?>(released);
+        }
+    }
+
+    private sealed class FakeRecipeCatalog(CodexTaskRecipeSnapshot recipe) : ICodexTaskRecipeCatalog
+    {
+        public IReadOnlyList<CodexTaskRecipeSnapshot> List() => [recipe];
+
+        public CodexTaskRecipeSnapshot? Find(string id)
+            => recipe.Id.Equals(id, StringComparison.OrdinalIgnoreCase) ? recipe : null;
+    }
+
+    private sealed class FakeWorkerRegistry : ICodexWorkerRegistry
+    {
+        public bool Draining { get; set; }
+
+        public HashSet<string> ActiveTaskIds { get; } = new(StringComparer.Ordinal);
+
+        public Task<CodexWorkerSnapshot> GetSnapshotAsync(CancellationToken cancellationToken)
+            => Task.FromResult(new CodexWorkerSnapshot(
+                "worker:test",
+                "Test worker",
+                Draining ? CodexWorkerState.Draining : CodexWorkerState.Online,
+                "ready",
+                "test",
+                ActiveTaskIds.Count,
+                2,
+                DateTimeOffset.UtcNow,
+                DateTimeOffset.UtcNow,
+                ["task-workspaces"],
+                []));
+
+        public Task<CodexWorkerLease?> TryAcquireLeaseAsync(string taskId, TimeSpan lifetime, CancellationToken cancellationToken)
+            => Draining
+                ? Task.FromResult<CodexWorkerLease?>(null)
+                : Task.FromResult<CodexWorkerLease?>(ActiveTaskIds.Add(taskId)
+                    ? new CodexWorkerLease($"lease:{taskId}", taskId, "worker:test", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddHours(1))
+                    : null);
+
+        public Task<bool> ReleaseLeaseAsync(string taskId, CancellationToken cancellationToken)
+            => Task.FromResult(ActiveTaskIds.Remove(taskId));
+
+        public Task<bool> SetDrainingAsync(bool draining, CancellationToken cancellationToken)
+        {
+            bool changed = Draining != draining;
+            Draining = draining;
+            return Task.FromResult(changed);
+        }
+    }
+
+    private sealed class FakeBrowserPairingStore(string expectedCode) : ITelegramMiniAppBrowserPairingStore
+    {
+        public long? ApprovedUserId { get; private set; }
+
+        public int ApprovalCount { get; private set; }
+
+        public Task<TelegramMiniAppBrowserPairingStart> StartAsync(CancellationToken cancellationToken)
+            => Task.FromResult(new TelegramMiniAppBrowserPairingStart("pairing:test", expectedCode, "token:test", DateTimeOffset.UtcNow.AddMinutes(10)));
+
+        public Task<TelegramMiniAppBrowserPairingStatus> GetPairingStatusAsync(string pairingToken, CancellationToken cancellationToken)
+            => Task.FromResult(new TelegramMiniAppBrowserPairingStatus("pending", DateTimeOffset.UtcNow.AddMinutes(10), null, null));
+
+        public Task<bool> ApproveAsync(string pairingCode, long userId, CancellationToken cancellationToken)
+        {
+            if (!string.Equals(pairingCode, expectedCode, StringComparison.Ordinal))
+            {
+                return Task.FromResult(false);
+            }
+
+            ApprovalCount++;
+            ApprovedUserId = userId;
+            return Task.FromResult(true);
+        }
+
+        public Task<int> RevokeAsync(long userId, CancellationToken cancellationToken)
+            => Task.FromResult(0);
+
+        public Task<long?> AuthenticateSessionAsync(string sessionToken, CancellationToken cancellationToken)
+            => Task.FromResult<long?>(null);
+
+        public Task<IReadOnlyList<TelegramMiniAppBrowserSessionSummary>> ListSessionsAsync(long userId, CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<TelegramMiniAppBrowserSessionSummary>>([]);
+    }
+
     private sealed record PlanSendRequest(string Input);
 
     private sealed class FakeCodexAccountUsageService : ICodexAccountUsageService
@@ -3362,11 +3971,18 @@ public sealed class TelegramCommandHandlerTests
 
         public Exception? Exception { get; set; }
 
+        public TaskCompletionSource<string>? Pending { get; set; }
+
         public Task<string> TranscribeAsync(string audioFilePath, CancellationToken cancellationToken)
         {
             if (Exception is not null)
             {
                 throw Exception;
+            }
+
+            if (Pending is not null)
+            {
+                return Pending.Task;
             }
 
             return Task.FromResult(Transcript);
@@ -3395,6 +4011,10 @@ public sealed class TelegramCommandHandlerTests
         public List<CallbackAnswer> CallbackAnswers { get; } = [];
 
         public List<TelegramMessageReaction> Reactions { get; } = [];
+
+        public List<int> DeletedMessageIds { get; } = [];
+
+        public bool DeleteSucceeds { get; set; }
 
         public Task SendTextMessageAsync(
             TelegramConversationScope conversation,
@@ -3451,6 +4071,16 @@ public sealed class TelegramCommandHandlerTests
         {
             Reactions.Add(reaction);
             return Task.CompletedTask;
+        }
+
+        public Task<bool> TryDeleteMessageAsync(long chatId, int messageId, CancellationToken cancellationToken)
+        {
+            if (DeleteSucceeds)
+            {
+                DeletedMessageIds.Add(messageId);
+            }
+
+            return Task.FromResult(DeleteSucceeds);
         }
     }
 

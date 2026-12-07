@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c141b">
+  <title>Codex session</title>
+  <link rel="stylesheet" href="/vendor/incursa-ui-kit/dist/inc-design-language.css">
+  <link rel="stylesheet" href="/vendor/incursa-ui-kit/dist/web-components/style.css">
+  <link rel="stylesheet" href="/app.css">
+  <script src="https://telegram.org/js/telegram-web-app.js?63"></script>
+  <script type="module" src="/vendor/incursa-ui-kit/dist/web-components/index.js"></script>
+</head>
+<body>
+  <div class="app-frame">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Codex Telegram home"><span class="brand-mark" aria-hidden="true">C</span><span id="repository-label">Codex session</span></a>
+      <div class="topbar-actions">
+        <span id="connection-badge" class="connection-badge" data-variant="neutral"><span class="connection-dot"></span>Connecting</span>
+        <span id="viewport-badge" class="viewport-badge" hidden>Webview</span>
+        <button id="fullscreen-button" class="quiet-button" type="button" hidden>Fullscreen</button>
+        <button id="global-instructions-button" class="quiet-button" type="button">Global instructions</button>
+        <button id="refresh-button" class="icon-button" type="button" aria-label="Refresh session" title="Refresh session">↻</button>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <div id="notice" class="notice" role="status" hidden></div>
+      <section id="browser-pairing-card" class="pairing-panel" hidden>
+        <div><p class="section-kicker">Browser access</p><h2>Connect this browser</h2><p>Approve this short-lived, read-only browser session from the bot's private Telegram chat.</p></div>
+        <div class="pairing-code" id="browser-pairing-code">—</div>
+        <p id="browser-pairing-instructions" class="supporting-copy">Send the code to your bot as <code>/pair …</code>.</p>
+        <button id="browser-pairing-retry" class="secondary-button" type="button">Get a new code</button>
+      </section>
+
+      <section id="empty-state" class="empty-state" hidden>
+        <div class="empty-icon" aria-hidden="true">⌂</div><h1>No active session</h1><p>Open a session in Telegram to use its control panel.</p>
+        <button id="empty-global-button" class="secondary-button" type="button">Global instructions</button>
+      </section>
+
+      <section id="session-screen" hidden aria-labelledby="session-heading">
+        <div class="session-header">
+          <div class="session-identity">
+            <p class="section-kicker">Session</p>
+            <form id="session-name-form" class="session-name-form"><label class="sr-only" for="session-name-input">Session name</label><input id="session-name-input" name="name" maxlength="160" autocomplete="off"><button class="edit-button" type="submit" aria-label="Save session name" title="Save session name">↗</button></form>
+            <h1 id="session-heading" class="sr-only">Current Codex session</h1>
+            <div id="session-repository" class="repository-line"><span aria-hidden="true">⌂</span><span>—</span></div><div id="session-path" class="session-path">—</div>
+          </div>
+          <div class="session-switch-wrap"><button id="session-switch-button" class="secondary-button" type="button" aria-expanded="false" aria-controls="session-switch-list">⇄ <span>Switch session</span>⌄</button><div id="session-switch-list" class="session-switch-list" hidden></div></div>
+        </div>
+
+        <div id="activity-strip" class="activity-strip" data-state="ready" aria-live="polite"><div class="activity-heading"><span class="activity-dot" aria-hidden="true"></span><strong id="activity-status">Ready</strong><span aria-hidden="true">·</span><span id="activity-elapsed">—</span></div><div id="activity-description" class="activity-description">Waiting for the next turn</div></div>
+
+        <div class="control-grid">
+          <section class="control-panel goal-panel" aria-labelledby="goal-title">
+            <div class="panel-heading"><div><h2 id="goal-title">Goal</h2><p>What this session is trying to accomplish.</p></div><span id="goal-state" class="state-label">No goal</span></div>
+            <form id="goal-form"><label class="sr-only" for="goal-input">Session goal</label><textarea id="goal-input" name="objective" rows="4" maxlength="4000" placeholder="Set a goal for this session"></textarea><div class="form-actions"><button id="goal-save-button" class="primary-button" type="submit">Save</button><button id="goal-clear-button" class="secondary-button" type="button">Clear</button></div></form>
+            <div id="goal-confirmation" class="confirmation-line" hidden></div><div class="goal-secondary-actions"><button id="goal-status-button" class="text-button" type="button" hidden></button></div>
+          </section>
+
+          <section class="control-panel settings-panel" aria-labelledby="settings-title">
+            <div class="panel-heading"><div><h2 id="settings-title">Model &amp; thinking</h2><p>Changes are session-specific and apply to the next turn.</p></div></div>
+            <label class="field-label" for="model-select">Model</label><select id="model-select" class="select-control" aria-describedby="settings-acceptance"></select>
+            <label class="field-label" for="effort-select">Thinking effort</label><select id="effort-select" class="select-control" aria-describedby="settings-acceptance"></select>
+            <div id="settings-acceptance" class="settings-acceptance"><span class="info-mark" aria-hidden="true">i</span><span id="settings-acceptance-text">Idle session · effective selection</span></div>
+          </section>
+        </div>
+
+        <section class="control-panel usage-panel" aria-labelledby="usage-title"><div class="panel-heading usage-heading"><div><h2 id="usage-title">Account usage</h2><p>Quota usage for the connected Codex account. Windows are reported by the runtime.</p></div><span id="usage-retrieved" class="panel-meta">—</span></div><div id="usage-list" class="usage-list"></div></section>
+        <button id="global-card-button" class="global-link" type="button"><span class="global-link-icon" aria-hidden="true">▤</span><span class="global-link-copy"><strong>Global instructions</strong><span>Applies to new sessions; current session adopts them at the next safe boundary.</span></span><span class="global-link-arrow" aria-hidden="true">›</span></button>
+      </section>
+
+      <aside id="global-drawer" class="global-drawer" hidden aria-labelledby="global-drawer-title"><div class="drawer-heading"><div><p class="section-kicker">Shared profile</p><h2 id="global-drawer-title">Global instructions</h2><p>These instructions affect all new sessions on this configured host. An existing session adopts saved changes at its next supported safe boundary.</p></div><button id="global-close-button" class="icon-button" type="button" aria-label="Close global instructions">×</button></div><label class="sr-only" for="global-instructions-input">Global instructions</label><textarea id="global-instructions-input" rows="9" maxlength="8000" placeholder="Keep responses concise. Report what changed, what you tested, and anything unresolved."></textarea><div class="form-actions"><button id="global-save-button" class="primary-button" type="button">Save</button><button id="global-clear-button" class="secondary-button" type="button">Clear</button></div><div id="global-application-state" class="drawer-note">Saved instructions are not a chat message and will not interrupt work.</div></aside>
+    </main>
+    <footer class="app-footer"><span>Incursa Codex Telegram</span><span>Telegram is the conversation</span></footer>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
