@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
+using Incursa.Codex.Telegram.Configuration;
 using Incursa.Codex.Telegram.Models;
 using Incursa.Codex.Telegram.Options;
 using Incursa.Codex.Telegram.Services;
@@ -81,6 +82,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
     private readonly ITelegramDebugTraceStore _traceStore;
     private readonly ITelegramBotStateStore? _stateStore;
     private readonly ILogger<TelegramTurnOutputRelay> _logger;
+    private readonly string _tempRoot;
     private readonly ConcurrentDictionary<TelegramLiveTurnCardKey, TelegramLiveTurnCardState> _liveCards = new();
     private readonly ConcurrentDictionary<TelegramLiveTurnCardKey, TelegramCompactPulseState> _compactPulses = new();
 
@@ -98,6 +100,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
     /// <param name="eventLog">Session event projection updated when assistant text is actually queued to Telegram.</param>
     /// <param name="traceStore">Optional trace store for turn and delivery diagnostics.</param>
     /// <param name="stateStore">Optional persisted Telegram state used to recover output followers after restart or race windows.</param>
+    /// <param name="codexOptions">Optional workspace options used to isolate temporary outbound artifacts per instance.</param>
     public TelegramTurnOutputRelay(
         IOutboundTelegramQueue outboundQueue,
         ITelegramThreadFollowRegistry followRegistry,
@@ -109,7 +112,8 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
         ILogger<TelegramTurnOutputRelay> logger,
         ICodexSessionEventLog? eventLog = null,
         ITelegramDebugTraceStore? traceStore = null,
-        ITelegramBotStateStore? stateStore = null)
+        ITelegramBotStateStore? stateStore = null,
+        IOptions<CodexTelegramOptions>? codexOptions = null)
     {
         _outboundQueue = outboundQueue;
         _followRegistry = followRegistry;
@@ -122,6 +126,9 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
         _traceStore = traceStore ?? NullTelegramDebugTraceStore.Instance;
         _stateStore = stateStore;
         _logger = logger;
+        _tempRoot = codexOptions is null
+            ? Path.Combine(Path.GetTempPath(), "codex-telegram")
+            : CodexTelegramDataRoot.GetTempRoot(codexOptions.Value);
     }
 
     /// <inheritdoc />
@@ -133,7 +140,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
         }
 
         TelegramOutputPresentationMode presentationMode = _outputModeState.CurrentMode;
-        if (presentationMode is TelegramOutputPresentationMode.Verbose or TelegramOutputPresentationMode.Compact)
+        if (presentationMode is TelegramOutputPresentationMode.Verbose or TelegramOutputPresentationMode.Compact or TelegramOutputPresentationMode.Balanced)
         {
             return;
         }
@@ -230,7 +237,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
                 repost: true,
                 presentationMode,
                 cancellationToken).ConfigureAwait(false);
-            if (presentationMode == TelegramOutputPresentationMode.Compact)
+            if (presentationMode is TelegramOutputPresentationMode.Compact or TelegramOutputPresentationMode.Balanced)
             {
                 await PublishCompactPulseAsync(entry, CodexOutboundMessageKind.Update, entry.Body ?? entry.Title, cancellationToken).ConfigureAwait(false);
             }
@@ -315,7 +322,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
         }
 
         TelegramOutputPresentationMode presentationMode = _outputModeState.CurrentMode;
-        if (presentationMode is TelegramOutputPresentationMode.Verbose or TelegramOutputPresentationMode.Compact)
+        if (presentationMode is TelegramOutputPresentationMode.Verbose or TelegramOutputPresentationMode.Compact or TelegramOutputPresentationMode.Balanced)
         {
             return false;
         }
@@ -401,7 +408,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
         TelegramOutputPresentationMode presentationMode,
         CancellationToken cancellationToken)
     {
-        if (presentationMode is TelegramOutputPresentationMode.Verbose or TelegramOutputPresentationMode.Compact
+        if (presentationMode is TelegramOutputPresentationMode.Verbose or TelegramOutputPresentationMode.Compact or TelegramOutputPresentationMode.Balanced
             || string.IsNullOrWhiteSpace(entry.ThreadId))
         {
             return;
@@ -486,13 +493,14 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
             int? messageId;
             if (previousMessageId.HasValue)
             {
-                bool edited = await _messageSender.TryEditTextMessageAsync(
+                bool edited = await TryEditTextMessageAsync(
                     snapshot.Conversation,
                     previousMessageId.Value,
                     cardText,
                     buttons,
                     cancellationToken,
-                    debugContext).ConfigureAwait(false);
+                    debugContext,
+                    _outputOptions.TextFormat).ConfigureAwait(false);
                 if (!edited)
                 {
                     if (!repost)
@@ -502,12 +510,13 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
                         return false;
                     }
 
-                    messageId = await _messageSender.SendTextMessageAndGetIdAsync(
+                    messageId = await SendTextMessageAndGetIdAsync(
                         snapshot.Conversation,
                         cardText,
                         buttons,
                         cancellationToken,
-                        debugContext).ConfigureAwait(false);
+                        debugContext,
+                        _outputOptions.TextFormat).ConfigureAwait(false);
                 }
                 else
                 {
@@ -516,7 +525,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
             }
             else
             {
-                messageId = await _messageSender.SendTextMessageAndGetIdAsync(snapshot.Conversation, cardText, buttons, cancellationToken, debugContext).ConfigureAwait(false);
+                messageId = await SendTextMessageAndGetIdAsync(snapshot.Conversation, cardText, buttons, cancellationToken, debugContext, _outputOptions.TextFormat).ConfigureAwait(false);
             }
 
             if (messageId.HasValue)
@@ -608,7 +617,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
             builder.AppendLine("Latest:");
             builder.AppendLine(snapshot.Latest);
         }
-        builder.AppendLine("--- /live card ---");
+        builder.AppendLine("--- end live card ---");
         return builder.ToString().TrimEnd();
     }
 
@@ -686,6 +695,29 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
         }
     }
 
+    private Task<int?> SendTextMessageAndGetIdAsync(
+        TelegramConversationScope conversation,
+        string text,
+        IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons,
+        CancellationToken cancellationToken,
+        TelegramDebugMessageContext? debugContext,
+        TelegramTextFormat textFormat)
+        => _messageSender is IFormattedTelegramBotMessageSender formatted
+            ? formatted.SendTextMessageAndGetIdAsync(conversation, text, buttons, cancellationToken, debugContext, textFormat)
+            : _messageSender.SendTextMessageAndGetIdAsync(conversation, text, buttons, cancellationToken, debugContext);
+
+    private Task<bool> TryEditTextMessageAsync(
+        TelegramConversationScope conversation,
+        int messageId,
+        string text,
+        IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons,
+        CancellationToken cancellationToken,
+        TelegramDebugMessageContext? debugContext,
+        TelegramTextFormat textFormat)
+        => _messageSender is IFormattedTelegramBotMessageSender formatted
+            ? formatted.TryEditTextMessageAsync(conversation, messageId, text, buttons, cancellationToken, debugContext, textFormat)
+            : _messageSender.TryEditTextMessageAsync(conversation, messageId, text, buttons, cancellationToken, debugContext);
+
     private async Task ReactToTerminalTurnAsync(CodexTimelineEntryVm entry, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(entry.ThreadId) || string.IsNullOrWhiteSpace(entry.TurnId))
@@ -740,6 +772,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
                         TurnId = string.IsNullOrWhiteSpace(turnId) ? null : turnId,
                         Kind = kind,
                         Text = FormatSpecialMessageForTelegram(eventType, kind, text, presentationMode),
+                        TextFormat = _outputOptions.TextFormat,
                         CreatedUtc = createdUtc,
                         Priority = priority,
                         TraceId = _traceStore.TryGetTraceIdForTurn(threadId, turnId),
@@ -765,7 +798,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
         string? text,
         CancellationToken cancellationToken)
     {
-        if (_outputModeState.CurrentMode != TelegramOutputPresentationMode.Compact
+        if (_outputModeState.CurrentMode is not (TelegramOutputPresentationMode.Compact or TelegramOutputPresentationMode.Balanced)
             || string.IsNullOrWhiteSpace(entry.ThreadId)
             || IsTerminalTurnEvent(entry)
             || IsHighPriorityDurableEvent(entry, kind)
@@ -836,6 +869,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
                     TurnId = string.IsNullOrWhiteSpace(entry.TurnId) ? null : entry.TurnId,
                     Kind = CodexOutboundMessageKind.Progress,
                     Text = builder.ToString().TrimEnd(),
+                    TextFormat = _outputOptions.TextFormat,
                     CreatedUtc = createdUtc,
                     Priority = OutboundPriority.Low,
                     TraceId = _traceStore.TryGetTraceIdForTurn(threadId, entry.TurnId),
@@ -1174,7 +1208,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
         }
 
         string normalized = text.Trim();
-        return $"--- {boundary} ---{Environment.NewLine}{normalized}{Environment.NewLine}--- /{boundary} ---";
+        return $"--- {boundary} ---{Environment.NewLine}{normalized}{Environment.NewLine}--- end {boundary} ---";
     }
 
     private static string? ResolveSpecialMessageBoundary(string eventType, CodexOutboundMessageKind kind, string text)
@@ -1267,7 +1301,44 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
             return true;
         }
 
+        // Balanced mode keeps only concise lifecycle/milestone summaries, while routine
+        // updates remain quiet and are represented by the sparse still-working pulse.
+        if (presentationMode == TelegramOutputPresentationMode.Balanced)
+        {
+            return IsBalancedMilestone(entry) || IsHighPriorityDurableEvent(entry, kind);
+        }
+
         return IsHighPriorityDurableEvent(entry, kind);
+    }
+
+    private static bool IsBalancedMilestone(CodexTimelineEntryVm entry)
+    {
+        string type = entry.Type ?? string.Empty;
+        if (string.Equals(type, TurnStartedType, StringComparison.OrdinalIgnoreCase)
+            || IsRetryNotice(entry)
+            || ContainsAny(type, "phase", "milestone")
+            || IsApprovalNeeded(entry))
+        {
+            return true;
+        }
+
+        // Tool/command completion is useful as a milestone; the running/progress
+        // updates leading to it are intentionally left to the sparse pulse.
+        if (entry.IsInternal
+            && (type.StartsWith("item.command", StringComparison.OrdinalIgnoreCase)
+                || type.StartsWith("item.tool", StringComparison.OrdinalIgnoreCase)
+                || type.StartsWith("item.file_change", StringComparison.OrdinalIgnoreCase)))
+        {
+            string status = GetMetadata(entry, "status") ?? string.Empty;
+            string? exitCode = GetMetadata(entry, "exitCode");
+            return status.Contains("completed", StringComparison.OrdinalIgnoreCase)
+                || status.Contains("succeeded", StringComparison.OrdinalIgnoreCase)
+                || status.Contains("failed", StringComparison.OrdinalIgnoreCase)
+                || status.Contains("error", StringComparison.OrdinalIgnoreCase)
+                || (int.TryParse(exitCode, out int code) && code != 0);
+        }
+
+        return false;
     }
 
     private static bool IsHighPriorityDurableEvent(CodexTimelineEntryVm entry, CodexOutboundMessageKind kind)
@@ -1416,7 +1487,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
     private static string? GetMetadata(CodexTimelineEntryVm entry, string key)
         => entry.Metadata.TryGetValue(key, out string? value) && !string.IsNullOrWhiteSpace(value) ? value : null;
 
-    private static bool TryResolveExplicitMediaFile(CodexTimelineEntryVm entry, out string path, out string? contentType)
+    private bool TryResolveExplicitMediaFile(CodexTimelineEntryVm entry, out string path, out string? contentType)
     {
         if (TryResolveExplicitMediaPath(entry, out path, out contentType))
         {
@@ -1474,7 +1545,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
         return true;
     }
 
-    private static bool TryMaterializeExplicitMediaData(CodexTimelineEntryVm entry, out string path, out string? contentType)
+    private bool TryMaterializeExplicitMediaData(CodexTimelineEntryVm entry, out string path, out string? contentType)
     {
         path = string.Empty;
         contentType = null;
@@ -1524,7 +1595,7 @@ internal sealed class TelegramTurnOutputRelay : ITelegramTurnOutputRelay
 
         string extension = ExtensionForContentType(contentType);
         string fileName = ResolveMaterializedFileName(entry, extension);
-        string directory = Path.Combine(Path.GetTempPath(), "codex-telegram", "outbound-artifacts");
+        string directory = Path.Combine(_tempRoot, "outbound-artifacts");
         Directory.CreateDirectory(directory);
         path = Path.Combine(directory, fileName);
         File.WriteAllBytes(path, bytes);

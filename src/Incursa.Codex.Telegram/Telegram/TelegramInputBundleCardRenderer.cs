@@ -34,9 +34,14 @@ internal sealed class TelegramInputBundleCardRenderer : ITelegramInputBundleCard
     private string BuildText(TelegramInputBundle bundle, TelegramInputBundleCardBehavior behavior)
     {
         StringBuilder builder = new();
-        builder.AppendLine(bundle.Status is TelegramInputBundleStatus.Capturing
-            ? bundle.HasContent ? "Input ready" : "Add input"
-            : behavior.StatusText);
+        if (bundle.Status is not TelegramInputBundleStatus.Capturing)
+        {
+            builder.AppendLine(behavior.StatusText);
+            AppendAdvisory(builder, behavior.AdvisoryText);
+            return builder.ToString().TrimEnd();
+        }
+
+        builder.AppendLine(bundle.HasContent ? "Input ready" : "Add input");
         if (!string.IsNullOrWhiteSpace(bundle.SessionId))
         {
             builder.AppendLine(CultureInfo.InvariantCulture, $"Session: {bundle.SessionName} ({ShortId(bundle.SessionId)})");
@@ -67,13 +72,18 @@ internal sealed class TelegramInputBundleCardRenderer : ITelegramInputBundleCard
             builder.AppendLine(TrimPreview(combinedText, GetPreviewCharacters()));
         }
 
-        if (!string.IsNullOrWhiteSpace(behavior.AdvisoryText))
-        {
-            builder.AppendLine();
-            builder.AppendLine(behavior.AdvisoryText);
-        }
+        AppendAdvisory(builder, behavior.AdvisoryText);
 
         return builder.ToString().TrimEnd();
+    }
+
+    private static void AppendAdvisory(StringBuilder builder, string? advisoryText)
+    {
+        if (!string.IsNullOrWhiteSpace(advisoryText))
+        {
+            builder.AppendLine();
+            builder.AppendLine(advisoryText);
+        }
     }
 
     private static IReadOnlyList<IReadOnlyList<TelegramReplyButton>> BuildButtons(
