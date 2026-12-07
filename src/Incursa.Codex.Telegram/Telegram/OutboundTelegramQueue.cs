@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Incursa.Codex.Telegram.Options;
+using Incursa.Codex.Telegram.Services;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -99,6 +100,16 @@ internal sealed record OutboundTelegramMessage
     public string? TraceId { get; init; }
 
     /// <summary>
+    /// Gets the application-owned supervision run associated with this delivery.
+    /// </summary>
+    public string? RunId { get; init; }
+
+    /// <summary>
+    /// Gets the durable delivery record identifier, when one has been created.
+    /// </summary>
+    public string? DeliveryId { get; init; }
+
+    /// <summary>
     /// Gets the message kind used for filtering and compaction.
     /// </summary>
     public required CodexOutboundMessageKind Kind { get; init; }
@@ -107,6 +118,9 @@ internal sealed record OutboundTelegramMessage
     /// Gets the text to deliver after queueing and chunking.
     /// </summary>
     public required string Text { get; init; }
+
+    /// <summary>Text format requested for this payload; PlainText preserves legacy callers.</summary>
+    public TelegramTextFormat TextFormat { get; init; } = TelegramTextFormat.PlainText;
 
     /// <summary>
     /// Gets the Telegram-native file payload to send as a standalone item, when present.
@@ -135,20 +149,26 @@ internal sealed class OutboundTelegramDelivery
     internal OutboundTelegramDelivery(
         TelegramDestinationKey destination,
         string? text,
+        TelegramTextFormat textFormat,
         OutboundTelegramFile? file,
         TelegramDebugMessageContext? debugContext,
         string? traceId,
         string? sessionId,
         string? turnId,
+        string? runId,
+        string? deliveryId,
         TelegramOutboundOptions options)
     {
         Destination = destination;
         Text = text;
+        TextFormat = textFormat;
         File = file;
         DebugContext = debugContext;
         TraceId = traceId;
         SessionId = sessionId;
         TurnId = turnId;
+        RunId = runId;
+        DeliveryId = deliveryId;
         Options = options;
     }
 
@@ -161,6 +181,9 @@ internal sealed class OutboundTelegramDelivery
     /// Gets the text payload to send, when this delivery is a text chunk.
     /// </summary>
     public string? Text { get; }
+
+    /// <summary>Effective format for this prepared text chunk.</summary>
+    public TelegramTextFormat TextFormat { get; }
 
     /// <summary>
     /// Gets the Telegram-native file payload to send, when this delivery is a file item.
@@ -184,6 +207,10 @@ internal sealed class OutboundTelegramDelivery
     internal string? SessionId { get; }
 
     internal string? TurnId { get; }
+
+    internal string? RunId { get; }
+
+    internal string? DeliveryId { get; }
 
     internal TelegramOutboundOptions Options { get; }
 
@@ -362,6 +389,17 @@ internal interface IOutboundTelegramMessageSender
         TelegramDebugMessageContext? debugContext = null);
 }
 
+/// <summary>Optional additive sender seam carrying the configured text format.</summary>
+internal interface IFormattedOutboundTelegramMessageSender
+{
+    Task SendTextMessageAsync(
+        TelegramConversationScope conversation,
+        string text,
+        TelegramTextFormat textFormat,
+        CancellationToken cancellationToken,
+        TelegramDebugMessageContext? debugContext = null);
+}
+
 /// <summary>
 /// Exception raised when Telegram reports that outbound sends are being rate limited.
 /// </summary>
@@ -424,6 +462,7 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<OutboundTelegramScheduler> _logger;
     private readonly ITelegramDebugTraceStore _traceStore;
+    private readonly ICodexSupervisionLedger _supervisionLedger;
     private TelegramOutboundOptions _options;
     private TaskCompletionSource<bool> _workAvailableSignal = CreateWorkAvailableSignal();
     private DateTimeOffset? _globalBackoffUntilUtc;
@@ -438,19 +477,22 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
     /// <param name="options">Live outbound scheduler options.</param>
     /// <param name="logger">Logger for send failures and compaction.</param>
     /// <param name="traceStore">Optional trace store for delivery diagnostics.</param>
+    /// <param name="supervisionLedger">Optional durable supervision projection for delivery acknowledgements.</param>
     public OutboundTelegramScheduler(
         IOutboundTelegramMessageSender sender,
         TelegramMessageChunker chunker,
         TimeProvider timeProvider,
         IOptionsMonitor<TelegramOutboundOptions> options,
         ILogger<OutboundTelegramScheduler> logger,
-        ITelegramDebugTraceStore? traceStore = null)
+        ITelegramDebugTraceStore? traceStore = null,
+        ICodexSupervisionLedger? supervisionLedger = null)
     {
         _sender = sender;
         _chunker = chunker;
         _timeProvider = timeProvider;
         _logger = logger;
         _traceStore = traceStore ?? NullTelegramDebugTraceStore.Instance;
+        _supervisionLedger = supervisionLedger ?? new NullCodexSupervisionLedger();
         _options = options.CurrentValue;
         options.OnChange(updated => _options = updated);
     }
@@ -471,6 +513,37 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
         }
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
+        string? runId = message.RunId;
+        if (string.IsNullOrWhiteSpace(runId) && !string.IsNullOrWhiteSpace(message.TurnId))
+        {
+            try
+            {
+                runId = await _supervisionLedger.FindRunIdForTurnAsync(message.TurnId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                _logger.LogWarning(exception, "Could not resolve supervision run for outbound Telegram turn {TurnId}.", message.TurnId);
+            }
+        }
+
+        string? deliveryId = message.DeliveryId;
+        if (string.IsNullOrWhiteSpace(deliveryId) && !string.IsNullOrWhiteSpace(runId))
+        {
+            try
+            {
+                deliveryId = (await _supervisionLedger.StartDeliveryAsync(
+                    runId,
+                    message.MessageId,
+                    new TelegramConversationScope(message.ChatId, message.MessageThreadId),
+                    message.Kind.ToString(),
+                    cancellationToken).ConfigureAwait(false))?.DeliveryId;
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                _logger.LogWarning(exception, "Could not persist supervision delivery for outbound Telegram item {MessageId}.", message.MessageId);
+            }
+        }
+
         OutboundTelegramMessage normalized = message with
         {
             CreatedUtc = message.CreatedUtc == default ? now : message.CreatedUtc,
@@ -479,12 +552,14 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
             TraceId = string.IsNullOrWhiteSpace(message.TraceId)
                 ? _traceStore.TryGetTraceIdForTurn(message.SessionId, message.TurnId)
                 : message.TraceId,
+            RunId = runId,
+            DeliveryId = deliveryId,
         };
 
         TelegramDestinationKey destination = new(normalized.ChatId, normalized.MessageThreadId);
         int chunkCount = normalized.File is not null
             ? 1
-            : _chunker.Split(normalized.Text, options.MaxMessageChars).Count;
+            : _chunker.SplitFormatted(normalized.Text, options.MaxMessageChars, normalized.TextFormat).Count;
         lock (_gate)
         {
             DestinationBuffer buffer = _buffers.GetOrAdd(destination, _ => new DestinationBuffer(destination));
@@ -578,6 +653,7 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
             return false;
         }
 
+        await MarkSupervisionSendingAsync(delivery, cancellationToken).ConfigureAwait(false);
         OutboundTelegramDeliveryResult result = await SendDeliveryAsync(delivery, cancellationToken).ConfigureAwait(false);
         return await CompleteDeliveryAsync(delivery, result, cancellationToken).ConfigureAwait(false);
     }
@@ -658,11 +734,14 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
             return new OutboundTelegramDelivery(
                 buffer.Destination,
                 chunk.Text,
+                chunk.TextFormat,
                 chunk.File,
                 chunk.DebugContext,
                 chunk.TraceId,
                 chunk.SessionId,
                 chunk.TurnId,
+                chunk.RunId,
+                chunk.DeliveryId,
                 options);
         }
     }
@@ -690,6 +769,17 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
         if (!result.Succeeded)
         {
             Exception exception = result.Exception ?? new InvalidOperationException("Telegram outbound delivery failed without an exception.");
+            await UpdateSupervisionDeliveryAsync(
+                delivery,
+                exception is TelegramOutboundSendTimeoutException
+                    || exception is OperationCanceledException
+                    ? CodexSupervisionDeliveryState.Unknown
+                    : CodexSupervisionDeliveryState.Failed,
+                exception is TelegramOutboundSendTimeoutException
+                    || exception is OperationCanceledException
+                    ? "telegram_acceptance_unknown"
+                    : "telegram_send_failed",
+                cancellationToken).ConfigureAwait(false);
             if (exception is TelegramOutboundRateLimitException rateLimitException)
             {
                 ApplyBackoff(delivery.Destination.ChatId, rateLimitException.RetryAfter, global: false);
@@ -729,11 +819,12 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
             return false;
         }
 
+        string? completedDeliveryId;
         lock (_gate)
         {
             DateTimeOffset sentAt = _timeProvider.GetUtcNow();
             DestinationBuffer? buffer = _buffers.TryGetValue(delivery.Destination, out DestinationBuffer? current) ? current : null;
-            buffer?.CompleteCurrentChunk(sentAt);
+            completedDeliveryId = buffer?.CompleteCurrentChunk(sentAt);
             if (buffer is not null && !buffer.HasPending)
             {
                 _buffers.TryRemove(buffer.Destination, out _);
@@ -745,8 +836,62 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
             TrimGlobalSendTimestamps(sentAt);
         }
 
+        if (!string.IsNullOrWhiteSpace(completedDeliveryId))
+        {
+            await UpdateSupervisionDeliveryAsync(
+                delivery,
+                CodexSupervisionDeliveryState.Delivered,
+                "telegram_accepted",
+                cancellationToken,
+                completedDeliveryId).ConfigureAwait(false);
+        }
+
         await RecordOutboundTraceAsync(delivery, "telegram.outbound.sent", null, cancellationToken).ConfigureAwait(false);
         return true;
+    }
+
+    private async Task UpdateSupervisionDeliveryAsync(
+        OutboundTelegramDelivery delivery,
+        CodexSupervisionDeliveryState state,
+        string outcomeCode,
+        CancellationToken cancellationToken,
+        string? deliveryIdOverride = null)
+    {
+        string? deliveryId = deliveryIdOverride ?? delivery.DeliveryId;
+        if (string.IsNullOrWhiteSpace(deliveryId))
+        {
+            return;
+        }
+
+        try
+        {
+            await _supervisionLedger.UpdateDeliveryAsync(deliveryId, state, outcomeCode, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _logger.LogWarning(exception, "Could not persist supervision delivery {DeliveryId} as {State}.", deliveryId, state);
+        }
+    }
+
+    private async Task MarkSupervisionSendingAsync(OutboundTelegramDelivery delivery, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(delivery.DeliveryId))
+        {
+            return;
+        }
+
+        try
+        {
+            await _supervisionLedger.UpdateDeliveryAsync(
+                delivery.DeliveryId,
+                CodexSupervisionDeliveryState.Sending,
+                null,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _logger.LogWarning(exception, "Could not persist supervision delivery {DeliveryId} as sending.", delivery.DeliveryId);
+        }
     }
 
     private async Task SendWithTimeoutAsync(OutboundTelegramDelivery pending, TelegramOutboundOptions options, CancellationToken cancellationToken)
@@ -755,7 +900,9 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
         using CancellationTokenSource sendCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         Task sendTask = pending.File is not null
             ? _sender.SendFileMessageAsync(pending.Conversation, pending.File, sendCancellation.Token, pending.DebugContext)
-            : _sender.SendTextMessageAsync(pending.Conversation, pending.Text ?? string.Empty, sendCancellation.Token, pending.DebugContext);
+            : _sender is IFormattedOutboundTelegramMessageSender formattedSender
+                ? formattedSender.SendTextMessageAsync(pending.Conversation, pending.Text ?? string.Empty, pending.TextFormat, sendCancellation.Token, pending.DebugContext)
+                : _sender.SendTextMessageAsync(pending.Conversation, pending.Text ?? string.Empty, sendCancellation.Token, pending.DebugContext);
         Task timeoutTask = Task.Delay(timeout, _timeProvider, cancellationToken);
 
         Task completed = await Task.WhenAny(sendTask, timeoutTask).ConfigureAwait(false);
@@ -840,6 +987,7 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
                     continue;
                 }
 
+                await MarkSupervisionSendingAsync(delivery, cancellationToken).ConfigureAwait(false);
                 observer.OnNext(delivery);
                 OutboundTelegramDeliveryResult result = await WaitForDeliveryCompletionAsync(delivery, cancellationToken).ConfigureAwait(false);
                 await CompleteDeliveryAsync(delivery, result, cancellationToken).ConfigureAwait(false);
@@ -1237,8 +1385,11 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
                 message.SessionId,
                 message.TurnId,
                 message.TraceId,
+                message.RunId,
+                message.DeliveryId,
                 message.Kind,
                 message.Text,
+                message.TextFormat,
                 message.File,
                 message.CreatedUtc,
                 message.Priority));
@@ -1262,13 +1413,14 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
                 PreparedOutboundSend prepared = FormatNextSend();
                 if (prepared.File is not null)
                 {
-                    _chunks.Enqueue(new PreparedOutboundChunk(prepared.Text, prepared.File, prepared.DebugContext, prepared.TraceId, prepared.SessionId, prepared.TurnId));
+                    _chunks.Enqueue(new PreparedOutboundChunk(prepared.Text, prepared.TextFormat, prepared.File, prepared.DebugContext, prepared.TraceId, prepared.SessionId, prepared.TurnId, prepared.RunId, prepared.DeliveryId));
                 }
                 else
                 {
-                    foreach (string chunk in chunker.Split(prepared.Text ?? string.Empty, maxMessageChars))
+                    IReadOnlyList<TelegramTextChunk> chunks = chunker.SplitFormatted(prepared.Text ?? string.Empty, maxMessageChars, prepared.TextFormat);
+                    foreach (TelegramTextChunk chunk in chunks)
                     {
-                        _chunks.Enqueue(new PreparedOutboundChunk(chunk, null, prepared.DebugContext, prepared.TraceId, prepared.SessionId, prepared.TurnId));
+                        _chunks.Enqueue(new PreparedOutboundChunk(chunk.Text, chunk.Format, null, prepared.DebugContext, prepared.TraceId, prepared.SessionId, prepared.TurnId, prepared.RunId, prepared.DeliveryId));
                     }
                 }
             }
@@ -1280,12 +1432,19 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
         /// Marks the current prepared chunk as sent.
         /// </summary>
         /// <param name="sentAt">UTC time of the successful send.</param>
-        public void CompleteCurrentChunk(DateTimeOffset sentAt)
+        public string? CompleteCurrentChunk(DateTimeOffset sentAt)
         {
+            string? completedDeliveryId = null;
             LastSentUtc = sentAt;
             if (_chunks.Count > 0)
             {
+                PreparedOutboundChunk current = _chunks.Peek();
                 _chunks.Dequeue();
+                if (!string.IsNullOrWhiteSpace(current.DeliveryId)
+                    && !_chunks.Any(chunk => string.Equals(chunk.DeliveryId, current.DeliveryId, StringComparison.Ordinal)))
+                {
+                    completedDeliveryId = current.DeliveryId;
+                }
             }
 
             if (!HasPending)
@@ -1293,6 +1452,8 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
                 FirstPendingUtc = null;
                 LastEnqueuedUtc = null;
             }
+
+            return completedDeliveryId;
         }
 
         /// <summary>
@@ -1333,8 +1494,11 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
                     SessionId,
                     ResolveSingleValue(compactedItems.Select(message => message.TurnId)),
                     ResolveSingleValue(compactedItems.Select(message => message.TraceId)),
+                    null,
+                    null,
                     CodexOutboundMessageKind.System,
                     compactedText,
+                    ResolveTextFormat(compactedItems),
                     null,
                     FirstPendingUtc ?? DateTimeOffset.UtcNow,
                     OutboundPriority.High));
@@ -1360,20 +1524,26 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
             {
                 return new PreparedOutboundSend(
                     string.IsNullOrWhiteSpace(message.Text) ? message.File.Caption : message.Text,
+                    message.TextFormat,
                     message.File,
                     CreateDebugContext([message]),
                     message.TraceId,
                     message.SessionId,
-                    message.TurnId);
+                    message.TurnId,
+                    message.RunId,
+                    message.DeliveryId);
             }
 
             return new PreparedOutboundSend(
                 FormatBatchItem(message.Text),
+                message.TextFormat,
                 null,
                 CreateDebugContext([message]),
                 message.TraceId,
                 message.SessionId,
-                message.TurnId);
+                message.TurnId,
+                message.RunId,
+                message.DeliveryId);
         }
 
         private static TelegramDebugMessageContext CreateDebugContext(IReadOnlyList<PendingOutboundItem> messages)
@@ -1414,6 +1584,24 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
             return result;
         }
 
+        private static TelegramTextFormat ResolveTextFormat(IEnumerable<PendingOutboundItem> messages)
+        {
+            TelegramTextFormat? result = null;
+            foreach (PendingOutboundItem message in messages)
+            {
+                if (result is null)
+                {
+                    result = message.TextFormat;
+                }
+                else if (result.Value != message.TextFormat)
+                {
+                    return TelegramTextFormat.PlainText;
+                }
+            }
+
+            return result ?? TelegramTextFormat.PlainText;
+        }
+
         private static string FormatBatch(IReadOnlyList<PendingOutboundItem> messages)
         {
             if (messages.Count == 1)
@@ -1447,8 +1635,11 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
     /// <param name="SessionId">Associated Codex session ID.</param>
     /// <param name="TurnId">Associated Codex turn ID.</param>
     /// <param name="TraceId">Associated trace correlation ID.</param>
+    /// <param name="RunId">Application-owned supervision run ID.</param>
+    /// <param name="DeliveryId">Durable supervision delivery ID.</param>
     /// <param name="Kind">Message kind for compaction.</param>
     /// <param name="Text">Text to include in a batch.</param>
+    /// <param name="TextFormat">Text format to apply when preparing a delivery.</param>
     /// <param name="File">Standalone Telegram file payload, when present.</param>
     /// <param name="CreatedUtc">Source creation time.</param>
     /// <param name="Priority">Delivery priority.</param>
@@ -1457,27 +1648,36 @@ internal sealed class OutboundTelegramScheduler : BackgroundService, IOutboundTe
         string? SessionId,
         string? TurnId,
         string? TraceId,
+        string? RunId,
+        string? DeliveryId,
         CodexOutboundMessageKind Kind,
         string Text,
+        TelegramTextFormat TextFormat,
         OutboundTelegramFile? File,
         DateTimeOffset CreatedUtc,
         OutboundPriority Priority);
 
     private sealed record PreparedOutboundSend(
         string? Text,
+        TelegramTextFormat TextFormat,
         OutboundTelegramFile? File,
         TelegramDebugMessageContext DebugContext,
         string? TraceId,
         string? SessionId,
-        string? TurnId);
+        string? TurnId,
+        string? RunId,
+        string? DeliveryId);
 
     private sealed record PreparedOutboundChunk(
         string? Text,
+        TelegramTextFormat TextFormat,
         OutboundTelegramFile? File,
         TelegramDebugMessageContext DebugContext,
         string? TraceId,
         string? SessionId,
-        string? TurnId)
+        string? TurnId,
+        string? RunId,
+        string? DeliveryId)
     {
         public bool HasPayload => File is not null || !string.IsNullOrWhiteSpace(Text);
     }

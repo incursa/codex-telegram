@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Threading.Channels;
+using Incursa.Codex.Telegram.Configuration;
 using Incursa.Codex.Telegram.Options;
+using Incursa.Codex.Telegram.Services;
 using Incursa.Codex.Telegram.Telegram;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -77,6 +79,63 @@ public sealed class OutboundTelegramQueueTests
         Assert.Equal("codex.png", sent.File.FileName);
         Assert.Equal("shown screenshot", sent.File.Caption);
         Assert.Empty(sender.Sent);
+    }
+
+    [Fact]
+    public async Task ProcessNextAsync_TracksDeliveryOnlyAfterAllChunksAreAccepted()
+    {
+        using TemporaryDirectory temp = TemporaryDirectory.Create();
+        using CodexSupervisionLedger ledger = new(
+            Microsoft.Extensions.Options.Options.Create(new CodexTelegramOptions
+            {
+                Workspace = new CodexWorkspaceOptions
+                {
+                    DataRoot = temp.Path,
+                },
+            }),
+            TimeProvider.System,
+            temp.Path);
+        CodexSupervisionCommandStart started = await ledger.StartCommandAsync(
+            "command:delivery-queue",
+            "thread-delivery",
+            "Delivery test",
+            new TelegramConversationScope(1234, null),
+            1234,
+            "prompt",
+            CancellationToken.None);
+        await ledger.UpdateRunAsync(
+            started.Run!.RunId,
+            CodexSupervisionRunState.Running,
+            "thread-delivery",
+            "turn-delivery",
+            null,
+            CancellationToken.None);
+
+        TestTelegramSender sender = new();
+        OutboundTelegramScheduler scheduler = CreateScheduler(sender, new TelegramOutboundOptions
+        {
+            BatchWindowSeconds = 0,
+            PrivateMinimumSendIntervalSeconds = 0,
+            MaxMessageChars = 500,
+        }, supervisionLedger: ledger);
+        OutboundTelegramMessage message = CreateMessage(
+            CodexOutboundMessageKind.Completion,
+            new string('x', 1400),
+            sessionId: "thread-delivery",
+            turnId: "turn-delivery") with
+        {
+            MessageId = "queue-item-delivery",
+        };
+
+        await scheduler.EnqueueAsync(message, CancellationToken.None);
+        while (await scheduler.ProcessNextAsync(CancellationToken.None))
+        {
+        }
+
+        CodexSupervisionDeliverySnapshot delivery = Assert.Single(await ledger.ListDeliveriesAsync(1234, CancellationToken.None));
+        Assert.Equal(CodexSupervisionDeliveryState.Delivered, delivery.State);
+        Assert.Equal(3, delivery.AttemptCount);
+        Assert.Equal(3, sender.Sent.Count);
     }
 
     [Fact]
@@ -229,6 +288,34 @@ public sealed class OutboundTelegramQueueTests
 
         await WaitForConditionAsync(async () =>
             (await scheduler.GetStatusAsync(CancellationToken.None)).PendingChunkCount == 0);
+    }
+
+    [Fact]
+    public async Task ObserveDeliveries_PreservesRequestedTextFormatOnPreparedChunk()
+    {
+        TestTelegramSender sender = new();
+        OutboundTelegramScheduler scheduler = CreateScheduler(sender, new TelegramOutboundOptions
+        {
+            BatchWindowSeconds = 0,
+            PrivateMinimumSendIntervalSeconds = 0,
+            GroupMinimumSendIntervalSeconds = 0,
+            FlushIntervalMilliseconds = TelegramOutboundLimits.MinFlushIntervalMilliseconds,
+        });
+        TestDeliveryObserver observer = new();
+        using IDisposable subscription = scheduler.ObserveDeliveries().Subscribe(observer);
+
+        await scheduler.EnqueueAsync(
+            CreateMessage(
+                CodexOutboundMessageKind.Update,
+                "**formatted**",
+                textFormat: TelegramTextFormat.SafeMarkdownV2),
+            CancellationToken.None);
+
+        OutboundTelegramDelivery delivery = await observer.ReadRequiredAsync();
+
+        Assert.Equal("**formatted**", delivery.Text);
+        Assert.Equal(TelegramTextFormat.SafeMarkdownV2, delivery.TextFormat);
+        delivery.Complete();
     }
 
     [Fact]
@@ -1125,27 +1212,31 @@ public sealed class OutboundTelegramQueueTests
         TestTelegramSender sender,
         TelegramOutboundOptions options,
         TimeProvider? timeProvider = null,
-        ITelegramDebugTraceStore? traceStore = null)
+        ITelegramDebugTraceStore? traceStore = null,
+        ICodexSupervisionLedger? supervisionLedger = null)
         => new(
             sender,
             new TelegramMessageChunker(),
             timeProvider ?? TimeProvider.System,
             new StaticOptionsMonitor<TelegramOutboundOptions>(options),
             NullLogger<OutboundTelegramScheduler>.Instance,
-            traceStore);
+            traceStore,
+            supervisionLedger);
 
     private static OutboundTelegramScheduler CreateScheduler(
         TestTelegramSender sender,
         IOptionsMonitor<TelegramOutboundOptions> options,
         TimeProvider? timeProvider = null,
-        ITelegramDebugTraceStore? traceStore = null)
+        ITelegramDebugTraceStore? traceStore = null,
+        ICodexSupervisionLedger? supervisionLedger = null)
         => new(
             sender,
             new TelegramMessageChunker(),
             timeProvider ?? TimeProvider.System,
             options,
             NullLogger<OutboundTelegramScheduler>.Instance,
-            traceStore);
+            traceStore,
+            supervisionLedger);
 
     private static TelegramDebugTraceStore CreateTraceStore(string dataRoot)
         => new(
@@ -1168,7 +1259,8 @@ public sealed class OutboundTelegramQueueTests
         DateTimeOffset? createdUtc = null,
         OutboundPriority priority = OutboundPriority.Normal,
         bool omitCreatedUtc = false,
-        string? traceId = null)
+        string? traceId = null,
+        TelegramTextFormat textFormat = TelegramTextFormat.PlainText)
         => new()
         {
             MessageId = Guid.NewGuid().ToString("n"),
@@ -1179,6 +1271,7 @@ public sealed class OutboundTelegramQueueTests
             TraceId = traceId,
             Kind = kind,
             Text = text,
+            TextFormat = textFormat,
             CreatedUtc = omitCreatedUtc ? default : createdUtc ?? TestNow,
             Priority = priority,
         };

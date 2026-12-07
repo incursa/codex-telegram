@@ -20,6 +20,16 @@ Use [README.md](../README.md) for first setup and [usage.md](usage.md) for day-t
 8. Voice notes are transcribed first, then either captured into an input bundle or sent to the active session according to `TelegramInput:DefaultCaptureMode`.
 9. Groups and forum topics require an allowed user plus either `AllowedChatIds` or `/trust` from an allowed user in that chat.
 
+## Private setup
+
+`/setup openai-key` starts a private-chat-only one-message flow for configuring the local OpenAI transcription key. The bot deletes the next key message before saving it, excludes it from normal inbound tracing and Codex routing, and applies it to the next transcription request without a restart. Use `/setup cancel` to cancel. Deletion is best-effort, so do not use this convenience path when Telegram message exposure is unacceptable.
+
+## Workspace modes
+
+`CodexTelegram:Mode=GeneralPurpose` keeps the project catalog and `/projects`/`/project` selectors. `CodexTelegram:Mode=Repository` binds new sessions to `CodexTelegram:RepositoryRoot`, identifies the bot with `RepositoryDisplayLabel`, and removes project switching from the common menu. In repository mode use `/home` to see the bound repository and `/repo` for a concise branch, working-tree, and guidance-file summary.
+
+The compact Telegram picker intentionally omits advanced controls; all supported slash commands remain available through `/help`. After changing mode, use the interactive menu's Telegram repair action to reapply the mode-aware picker explicitly.
+
 ## Quick Workflow
 
 ```text
@@ -51,7 +61,19 @@ Syntax:
 Expected behavior:
 
 1. Replies with the supported command list.
-2. Adds navigation buttons for `Sessions`, `Projects`, and `Help`.
+2. Adds navigation buttons for `Sessions`, `Projects`, and `Help` in general-purpose mode, or `Sessions`, `Repository`, and `Help` in repository mode.
+
+### `/home`
+
+Shows the mode, safe repository/project label, active conversation/session, and the next useful action. Sending ordinary text from a private chat with no selected session creates the appropriate session automatically.
+
+### `/repo`
+
+Reads repository status without installing dependencies, changing branches, running repository scripts, or modifying files. In general-purpose mode it explains how to configure a dedicated repository instance.
+
+### `/resume <sessionId>`
+
+Alias for `/use <sessionId>`. It selects an existing session for this conversation; repository mode rejects sessions bound to another repository.
 
 ### `/whoami`
 
@@ -230,6 +252,8 @@ Syntax:
 /output mode compact
 /output mode verbose
 /output mode live
+/output mode balanced
+/output mode milestones
 /output mode final
 /output mode reset
 ```
@@ -240,9 +264,13 @@ Expected behavior:
 2. `compact` sends final output durably and publishes sparse still-working pulses while active work is otherwise quiet.
 3. `verbose` sends progress and update events as durable Telegram messages according to the normal filters.
 4. `live` uses an editable live turn card for progress/update events while final output remains durable Telegram history.
-5. `final` suppresses normal progress/update chatter and sends final output, errors, approval requests, and artifacts.
-6. `reset` clears the runtime override and returns to `TelegramOutput:PresentationMode`.
-7. The same choices are available from the `Output Mode` button on session cards.
+5. `balanced` publishes concise lifecycle/tool milestones and sparse still-working pulses for routine progress while final output remains durable.
+6. `milestones` and `milestone` are aliases for `balanced`.
+7. `final` suppresses normal progress/update chatter and sends final output, errors, approval requests, and artifacts.
+8. `reset` clears the runtime override and returns to `TelegramOutput:PresentationMode`.
+9. The same choices are available from the `Output Mode` button on session cards.
+
+`TelegramOutput:PresentationMode` is independent from `TelegramOutput:TextFormat`. The latter defaults to `PlainText`; set it to `SafeMarkdownV2` for the constrained formatter described in [usage.md](usage.md). A runtime `/output mode` override does not change text format.
 
 ### `/turn`
 
@@ -390,7 +418,7 @@ Expected behavior:
 3. Sends attachments with the prompt when attachments are present.
 4. With the default `TelegramInput:DefaultCaptureMode` of `BundleAlways`, creates or updates an editable input bundle before starting Codex.
 5. If an operator chooses `ImmediateText`, very long plain-text messages still open an input bundle before a turn starts, which keeps Telegram-split prompts together.
-6. The input bundle card shows only the current useful actions, such as Send now, Queue next, Steer current turn, Add more, Clear, and Cancel.
+6. While capturing, the input bundle card keeps the session, selected action, auto-dispatch timing, text and attachment counts, a short preview, and the current useful actions, such as Send now, Queue next, Steer current turn, Add more, Clear, and Cancel. When dispatch starts, it changes to `Bundle submitted` and removes its buttons; completion changes it to a terminal status without repeating the prompt.
 7. If `TelegramInput:AutoDispatchAfterSeconds` is greater than 0, an open bundle is automatically sent or queued after that many idle seconds with no new captured input.
 8. Telegram albums/media groups are debounced by `TelegramInput:MediaGroupDebounceMilliseconds` and forwarded as one inbound bundle candidate with all collected media.
 9. Slash commands remain available as fallbacks.
@@ -415,9 +443,11 @@ Example:
 
 Expected behavior:
 
-1. Routes text to the active session or creates one when allowed.
+1. Routes text to the active session or creates one when allowed. When the active session belongs to a remote task, the coordinator sends the bounded command to that task's owning worker.
 2. Useful when Telegram privacy mode or an unsupported chat type prevents normal auto-routing.
 3. Keeps immediate send behavior for command fallback use; normal non-command input is captured into an input bundle by default and can be changed with `TelegramInput:DefaultCaptureMode`.
+
+Remote `/send` currently supports text only. Plan mode is relayed with the same worker-owned execution boundary. Attachments, model/goal controls, and write-oriented review actions remain local-only until their dedicated remote contracts are added. The Mini App can read a remote task's bounded detail, review packet, and artifact metadata through the owning worker.
 
 ### `/steer <text>`
 
@@ -442,7 +472,7 @@ Expected behavior:
 3. Replies with an error if there is no live turn to steer.
 4. If Codex does not accept the steer request quickly, posts a durable pending message and later reports success or failure.
 
-Use `/send` for normal new work. Use `/steer` only while Codex is already working. Steering text is sent immediately and cannot be edited after the bot hands it to Codex; edit queued text first with `/queue edit <id> <new text>`.
+Use `/send` for normal new work. Use `/steer` only while Codex is already working. Steering text is sent immediately and cannot be edited after the bot hands it to Codex; edit queued text first with `/queue edit <id> <new text>`. For a selected remote task, steering is authenticated and executed by the owning worker, with duplicate command IDs suppressed at that worker.
 
 ### `/queue`
 
@@ -621,6 +651,69 @@ Expected behavior:
 4. Includes a compact `Rate limits` line with five-hour and weekly block percentages and reset times when Codex account data is available.
 5. Shows the last turn closeout when the current process has observed one, including missing-final-response warnings for streamed assistant text.
 6. Includes buttons for Send/Add Input, Steer, Queue, Refresh, Tail/History, Debug/Trace, Model, Thinking, and Stop/Cancel.
+
+### `/handoff [sessionId]`
+
+Emits a bounded context handoff for the selected session.
+
+Syntax:
+
+```text
+/handoff
+/handoff <sessionId>
+```
+
+Expected behavior:
+
+1. Defaults to the active session.
+2. Includes the application-owned task, run, command, Codex thread, and Codex turn identifiers when available.
+3. Includes a deterministic review-packet identifier and counts for Codex-reported changes and safe artifact metadata when the runtime is available.
+4. Does not transfer a workspace, replay a prompt, or approve an action. Continue consequential work in this Telegram conversation.
+5. Rejects sessions that are not selected or not owned by the requesting Telegram user.
+
+### `/task new [name] [| baseRef]`
+
+Creates an isolated task workspace and selects a new Codex session rooted in its worktree.
+
+    /task new
+    /task new Fix login | main
+
+The command:
+
+1. Resolves the active allowlisted project, or the configured repository in Repository mode.
+2. Creates a task-owned Git branch and worktree below the configured task-worktree root.
+3. Allocates a development port and a safe database namespace for the task.
+4. Creates and selects a Codex session whose working directory is the new worktree, then registers the task with the supervision ledger.
+
+Use /task status [taskId] to inspect the allocation. Stop the task session before releasing it. Then use /task release <taskId> confirm for a clean worktree, or /task discard <taskId> confirm only when explicitly discarding changes. A failed session creation is cleaned up when possible; no prompt is replayed and an existing session is never moved implicitly.
+
+### `/task remote <workerId> [name] [| baseRef] [| recipeId]`
+
+Creates a task on one explicitly selected registered worker. The coordinator first obtains an idempotent lease handoff, then asks the worker to validate its identity, repository admission, recipe version, and local readiness before creating the worktree and Codex session. The worker returns only bounded ownership and allocated-resource metadata; repository paths and Codex execution remain local to that worker. After creation, `/send <text>`, normal prompts with bounded attachments, Plan mode, `/steer`, `/stop`, confirmed `/kill`, and task workspace status/release can target the selected worker through authenticated relays. Model/reasoning controls and goal lifecycle operations also relay to the owning worker. Plan mode with attachments is rejected because that combination is not supported by the remote execution contract. The worker records durable command identity before execution and forwards bounded turn events back to the coordinator.
+
+    /task remote worker:linux Codex review | main | review-branch
+
+### `/pair <code>` / `/pair status` / `/pair revoke`
+
+Manages the optional standalone browser session. Open the Mini App URL in a browser and send its displayed pairing code as `/pair <code>` from the authorized private bot chat. `/pair status` lists the current user's browser sessions; `/pair revoke` revokes all of them. Pairing is disabled unless `TelegramMiniApp:BrowserPairingEnabled` is enabled. Browser sessions may use the same bounded review acknowledgement and handoff preparation as the Mini App, but never create a browser path for prompts, approvals, steering, or other Telegram control actions.
+
+### `/worker status` / `/worker drain confirm` / `/worker resume confirm` / `/worker update ...`
+
+Shows the local worker's readiness, capabilities, heartbeat, and task-lease capacity. `drain` stops new task claims while allowing existing work to finish; `resume` permits new claims again. Drain and resume require an authorized private chat and explicit confirmation. `/task remote` uses coordinator-issued lease handoff to provision a task on one explicitly selected worker. `/send`, normal prompts with bounded attachments, Plan mode, `/steer`, `/stop`, and confirmed `/kill` can then use the authenticated worker relay. `/task status`, `/task release <taskId> confirm`, and `/task discard <taskId> confirm` also relay to the owning worker; only bounded workspace evidence returns to the coordinator. Model/reasoning and goal controls use the authenticated settings relay. Plan mode with attachments remains unsupported remotely.
+
+`/worker update status` shows the persisted worker update state. When `CodexTelegram:Updates:Enabled` is enabled, `/worker update stage confirm` verifies the configured package path, SHA-256, release version, worker capabilities, and drained/idle state, then copies the package and current executable into the operator-owned staging root. `/worker update rollback confirm` stages the captured last-known-good executable after the worker is drained and idle. Both mutating commands require an authorized private chat and explicit confirmation. The external installer reports the running version, SHA-256, and health flag to `/api/worker/v1/update/complete` using `InstallerAuthenticationToken`; only a matching healthy process becomes `Active`, while failed health becomes `HealthFailed` and keeps rollback explicit. The application never replaces its protected installation.
+
+### `/update status` / `/update confirm` / `/update cancel confirm` / `/update rollback confirm`
+
+Requests, inspects, or recovers an update of the primary Codex Telegram host. This command is disabled unless `CodexTelegram:HostUpdate:Enabled` is true. It is available only from an authorized private chat. Update and rollback requests require no active Codex turn plus a worker that has already been drained with zero active task leases; cancelling a queued request does not require another drain.
+
+`/update confirm` writes a durable request for the root-owned Debian `codex-telegram-updater` service. `/update cancel confirm` removes only a queued `Requested`/`RollbackRequested` request while holding the shared update lock; it refuses to interfere with an updater that has already entered `Applying`. If the running version changed through a manual APT upgrade, `/update status` automatically reconciles the old request, removes it from the updater queue, and reports the manually detected result. `/update rollback confirm` writes an explicit rollback request. The Telegram process never invokes APT, `dpkg`, `systemctl`, a shell, or an arbitrary installer path. The updater owns package verification, caching the last-known-good `.deb`, the normal APT transaction, service restart, `/health` verification, and automatic rollback after a failed update. After a successful restart or rollback, the new process reports the terminal result to the conversation that requested the update. Ordinary `apt upgrade` remains an independent supported path and does not depend on Telegram.
+
+### `/recipe list` / `/recipe <id>`
+
+Lists or inspects the configured task recipes. A recipe has a stable ID and version, an operator-visible objective, optional Codex session instructions, expected outputs, and required worker capabilities. Recipe configuration is copied into an immutable snapshot when selected by `/task new` or `/task remote`.
+
+Use `/task new [name] [| baseRef] [| recipeId]` to create a task with a recipe. The recipe's Codex session instructions are applied when the session is created; the objective and version are retained in the supervision task record for review and handoff. Editing configuration never rewrites an existing task.
 
 ### `/usage`
 
@@ -1125,6 +1218,7 @@ Requirements:
 2. A transcription-capable `OpenAI:Model`.
 3. `ffmpeg` when transcoding is needed.
 4. Audio duration inside configured limits.
+5. The default audio limit is 10 minutes (`TelegramBot:MaxAudioDurationSeconds: 600`), and the default transcription request timeout is 15 minutes (`OpenAI:RequestTimeoutSeconds: 900`).
 
 Suggested first voice prompt:
 
