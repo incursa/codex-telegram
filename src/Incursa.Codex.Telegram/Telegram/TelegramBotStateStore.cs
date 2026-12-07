@@ -1,5 +1,8 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Incursa.Codex.Telegram.Configuration;
 using Incursa.Codex.Telegram.Options;
 using Microsoft.Extensions.Options;
 
@@ -7,6 +10,12 @@ namespace Incursa.Codex.Telegram.Telegram;
 
 internal interface ITelegramBotStateStore
 {
+    Task<bool> TryBeginUpdateAsync(long updateId, CancellationToken cancellationToken);
+
+    Task CompleteUpdateAsync(long updateId, CancellationToken cancellationToken);
+
+    Task AbandonUpdateAsync(long updateId, CancellationToken cancellationToken);
+
     Task<string?> GetActiveSessionIdAsync(TelegramConversationScope conversation, CancellationToken cancellationToken);
 
     Task SetActiveSessionIdAsync(TelegramConversationScope conversation, string sessionId, CancellationToken cancellationToken);
@@ -74,9 +83,27 @@ internal interface ITelegramBotStateStore
 
     Task<TelegramQueuedPrompt?> TryGetQueuedPromptAsync(string promptId, CancellationToken cancellationToken);
 
+    Task<TelegramQueuedPrompt?> TryGetQueuedPromptAsync(
+        string promptId,
+        TelegramConversationScope conversation,
+        CancellationToken cancellationToken);
+
     Task<TelegramQueuedPrompt?> TryRemoveQueuedPromptAsync(string promptId, long? ownerUserId, CancellationToken cancellationToken);
 
+    Task<TelegramQueuedPrompt?> TryRemoveQueuedPromptAsync(
+        string promptId,
+        long? ownerUserId,
+        TelegramConversationScope conversation,
+        CancellationToken cancellationToken);
+
     Task<TelegramQueuedPrompt?> TryUpdateQueuedPromptTextAsync(string promptId, long? ownerUserId, string text, CancellationToken cancellationToken);
+
+    Task<TelegramQueuedPrompt?> TryUpdateQueuedPromptTextAsync(
+        string promptId,
+        long? ownerUserId,
+        string text,
+        TelegramConversationScope conversation,
+        CancellationToken cancellationToken);
 
     Task<TelegramQueuedPrompt?> DequeueQueuedPromptAsync(CancellationToken cancellationToken);
 
@@ -97,18 +124,189 @@ internal sealed record TelegramConversationState(
     int QueuedPromptCount,
     DateTimeOffset? OldestQueuedPromptAt);
 
-internal sealed class TelegramBotStateStore : ITelegramBotStateStore
+internal sealed record TelegramUpdateReceipt(
+    long UpdateId,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? CompletedAt,
+    int AttemptCount);
+
+internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposable
 {
+    private static readonly TimeSpan UpdateReceiptLease = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan CompletedUpdateRetention = TimeSpan.FromDays(7);
+    private const int MaxUpdateReceipts = 2_000;
+
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly JsonSerializerOptions _jsonOptions = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true,
     };
     private readonly IOptions<CodexTelegramOptions> _options;
+    private readonly string _dataRoot;
+    private readonly Mutex? _instanceLock;
+    private readonly TimeProvider _timeProvider;
 
     public TelegramBotStateStore(IOptions<CodexTelegramOptions> options)
+        : this(options, TimeProvider.System)
+    {
+    }
+
+    internal TelegramBotStateStore(IOptions<CodexTelegramOptions> options, TimeProvider timeProvider)
     {
         _options = options;
+        _timeProvider = timeProvider;
+        _dataRoot = GetDataRoot();
+        _instanceLock = null;
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                Directory.CreateDirectory(_dataRoot);
+                Mutex instanceLock = new(false, BuildInstanceMutexName(_dataRoot));
+                bool acquired = false;
+                try
+                {
+                    try
+                    {
+                        acquired = instanceLock.WaitOne(0);
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                        acquired = true;
+                    }
+
+                    if (!acquired)
+                    {
+                        throw new IOException("The data root instance mutex is already owned by another process.");
+                    }
+
+                    _instanceLock = instanceLock;
+                }
+                catch
+                {
+                    if (acquired)
+                    {
+                        instanceLock.ReleaseMutex();
+                    }
+
+                    instanceLock.Dispose();
+                    throw;
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException or PlatformNotSupportedException)
+            {
+                throw new InvalidOperationException(
+                    $"The Codex Telegram data root '{_dataRoot}' is already in use by another process. Configure a distinct CodexTelegram:Workspace:DataRoot or CodexTelegram:InstanceId for each process.",
+                    exception);
+            }
+        }
+    }
+
+    internal string DataRoot => _dataRoot;
+
+    public async Task<bool> TryBeginUpdateAsync(long updateId, CancellationToken cancellationToken)
+    {
+        if (updateId <= 0)
+        {
+            return true;
+        }
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            TelegramBotState state = await LoadStateCoreAsync(cancellationToken).ConfigureAwait(false);
+            DateTimeOffset now = _timeProvider.GetUtcNow();
+            EnsureUpdateReceipts(state);
+            PruneUpdateReceipts(state, now);
+            TelegramUpdateReceipt? existing = state.UpdateReceipts.FirstOrDefault(receipt => receipt.UpdateId == updateId);
+            if (existing is not null)
+            {
+                if (existing.CompletedAt.HasValue || now - existing.StartedAt < UpdateReceiptLease)
+                {
+                    return false;
+                }
+
+                state.UpdateReceipts.Remove(existing);
+            }
+
+            state.UpdateReceipts.Add(new TelegramUpdateReceipt(updateId, now, null, (existing?.AttemptCount ?? 0) + 1));
+            TrimUpdateReceipts(state);
+            await SaveStateCoreAsync(state, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task CompleteUpdateAsync(long updateId, CancellationToken cancellationToken)
+    {
+        if (updateId <= 0)
+        {
+            return;
+        }
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            TelegramBotState state = await LoadStateCoreAsync(cancellationToken).ConfigureAwait(false);
+            DateTimeOffset now = _timeProvider.GetUtcNow();
+            EnsureUpdateReceipts(state);
+            PruneUpdateReceipts(state, now);
+            int index = state.UpdateReceipts.FindIndex(receipt => receipt.UpdateId == updateId);
+            if (index < 0)
+            {
+                return;
+            }
+
+            TelegramUpdateReceipt receipt = state.UpdateReceipts[index];
+            if (!receipt.CompletedAt.HasValue)
+            {
+                state.UpdateReceipts[index] = receipt with { CompletedAt = now };
+                await SaveStateCoreAsync(state, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task AbandonUpdateAsync(long updateId, CancellationToken cancellationToken)
+    {
+        if (updateId <= 0)
+        {
+            return;
+        }
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            TelegramBotState state = await LoadStateCoreAsync(cancellationToken).ConfigureAwait(false);
+            EnsureUpdateReceipts(state);
+            if (state.UpdateReceipts.RemoveAll(receipt => receipt.UpdateId == updateId) > 0)
+            {
+                await SaveStateCoreAsync(state, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public void Dispose()
+    {
+        _instanceLock?.Dispose();
+        _gate.Dispose();
+    }
+
+    private static string BuildInstanceMutexName(string dataRoot)
+    {
+        string normalized = OperatingSystem.IsWindows() ? dataRoot.ToUpperInvariant() : dataRoot;
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return $"Incursa.Codex.Telegram.{Convert.ToHexString(hash)}";
     }
 
     public async Task<string?> GetActiveSessionIdAsync(TelegramConversationScope conversation, CancellationToken cancellationToken)
@@ -291,6 +489,17 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore
         return state.QueuedPrompts.FirstOrDefault(prompt => IsPromptIdMatch(prompt, promptId));
     }
 
+    public async Task<TelegramQueuedPrompt?> TryGetQueuedPromptAsync(
+        string promptId,
+        TelegramConversationScope conversation,
+        CancellationToken cancellationToken)
+    {
+        TelegramBotState state = await LoadStateAsync(cancellationToken).ConfigureAwait(false);
+        return state.QueuedPrompts.FirstOrDefault(prompt =>
+            IsPromptIdMatch(prompt, promptId)
+            && prompt.ConversationScope == conversation);
+    }
+
     public async Task<TelegramQueuedPrompt?> TryRemoveQueuedPromptAsync(string promptId, long? ownerUserId, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -313,6 +522,36 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore
         }
     }
 
+    public async Task<TelegramQueuedPrompt?> TryRemoveQueuedPromptAsync(
+        string promptId,
+        long? ownerUserId,
+        TelegramConversationScope conversation,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            TelegramBotState state = await LoadStateCoreAsync(cancellationToken).ConfigureAwait(false);
+            TelegramQueuedPrompt? prompt = state.QueuedPrompts.FirstOrDefault(item =>
+                IsOwnedPromptIdMatch(item, promptId, ownerUserId)
+                && item.ConversationScope == conversation);
+            if (prompt is null)
+            {
+                return null;
+            }
+
+            state.QueuedPrompts.RemoveAll(item =>
+                IsPromptIdMatch(item, promptId)
+                && item.ConversationScope == conversation);
+            await SaveStateCoreAsync(state, cancellationToken).ConfigureAwait(false);
+            return prompt;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     public async Task<TelegramQueuedPrompt?> TryUpdateQueuedPromptTextAsync(
         string promptId,
         long? ownerUserId,
@@ -324,6 +563,36 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore
         {
             TelegramBotState state = await LoadStateCoreAsync(cancellationToken).ConfigureAwait(false);
             int index = state.QueuedPrompts.FindIndex(prompt => IsOwnedPromptIdMatch(prompt, promptId, ownerUserId));
+            if (index < 0)
+            {
+                return null;
+            }
+
+            TelegramQueuedPrompt updated = state.QueuedPrompts[index] with { Text = text };
+            state.QueuedPrompts[index] = updated;
+            await SaveStateCoreAsync(state, cancellationToken).ConfigureAwait(false);
+            return updated;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<TelegramQueuedPrompt?> TryUpdateQueuedPromptTextAsync(
+        string promptId,
+        long? ownerUserId,
+        string text,
+        TelegramConversationScope conversation,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            TelegramBotState state = await LoadStateCoreAsync(cancellationToken).ConfigureAwait(false);
+            int index = state.QueuedPrompts.FindIndex(prompt =>
+                IsOwnedPromptIdMatch(prompt, promptId, ownerUserId)
+                && prompt.ConversationScope == conversation);
             if (index < 0)
             {
                 return null;
@@ -427,7 +696,9 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore
 
         await using FileStream stream = File.OpenRead(statePath);
         TelegramBotState? state = await JsonSerializer.DeserializeAsync<TelegramBotState>(stream, _jsonOptions, cancellationToken).ConfigureAwait(false);
-        return state ?? new TelegramBotState();
+        state ??= new TelegramBotState();
+        EnsureUpdateReceipts(state);
+        return state;
     }
 
     private async Task SaveStateCoreAsync(TelegramBotState state, CancellationToken cancellationToken)
@@ -509,7 +780,9 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore
             return Path.GetFullPath(configuredRoot);
         }
 
-        return Path.Combine(AppContext.BaseDirectory, "App_Data", "codex-telegram");
+        return string.IsNullOrWhiteSpace(_options.Value.InstanceId)
+            ? Path.Combine(AppContext.BaseDirectory, "App_Data", "codex-telegram")
+            : CodexTelegramDataRoot.GetDefaultDataRoot(_options.Value.InstanceId);
     }
 
     private static void AddTrackedSession(TelegramBotState state, string sessionId)
@@ -559,6 +832,8 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore
 
     private sealed class TelegramBotState
     {
+        public int SchemaVersion { get; set; } = 2;
+
         [JsonPropertyName("ActiveSessionsByUserId")]
         public Dictionary<string, string> ActiveSessionsByScope { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -572,5 +847,30 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore
         public List<long> TrustedChatIds { get; set; } = [];
 
         public List<TelegramQueuedPrompt> QueuedPrompts { get; set; } = [];
+
+        public List<TelegramUpdateReceipt> UpdateReceipts { get; set; } = [];
+    }
+
+    private static void PruneUpdateReceipts(TelegramBotState state, DateTimeOffset now)
+    {
+        state.UpdateReceipts.RemoveAll(receipt =>
+            receipt.CompletedAt.HasValue
+                ? now - receipt.CompletedAt.Value > CompletedUpdateRetention
+                : now - receipt.StartedAt > UpdateReceiptLease);
+    }
+
+    private static void EnsureUpdateReceipts(TelegramBotState state)
+        => state.UpdateReceipts ??= [];
+
+    private static void TrimUpdateReceipts(TelegramBotState state)
+    {
+        if (state.UpdateReceipts.Count <= MaxUpdateReceipts)
+        {
+            return;
+        }
+
+        state.UpdateReceipts.Sort(static (left, right) =>
+            (left.CompletedAt ?? left.StartedAt).CompareTo(right.CompletedAt ?? right.StartedAt));
+        state.UpdateReceipts.RemoveRange(0, state.UpdateReceipts.Count - MaxUpdateReceipts);
     }
 }

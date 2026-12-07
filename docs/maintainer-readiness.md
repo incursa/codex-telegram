@@ -91,6 +91,7 @@ Optional voice transcription settings:
 - `OpenAI:ApiKey` or `OPENAI_API_KEY`
 - `OpenAI:Model`
 - `OpenAI:FfmpegPath`
+- `OpenAI:RequestTimeoutSeconds` (defaults to 900 seconds; bounded to 30 seconds through 1 hour)
 
 Security expectations:
 
@@ -162,6 +163,14 @@ Use the publish script directly when validating packaging or refreshing a local 
 
 `-StopRunningProcess` is intended for the published executable at the target path. It should not be treated as a general process killer.
 
+For Linux release packaging, run the dedicated release-style check:
+
+```powershell
+.\scripts\Test-LinuxReleasePackaging.ps1
+```
+
+This proves the archive contains the complete published `wwwroot` tree and `wwwroot/index.html`, then starts a clean extracted installation as a non-root user with `ProtectSystem=strict` and verifies `/` plus `/app.js`. The release workflow publishes the exact assets `codex-telegram-linux-x64`, `codex-telegram-linux-x64-webroot.tar.gz`, `codex-telegram-linux-x64.sha256`, and `codex-telegram-linux-x64-LICENSE.txt` from one tag commit.
+
 Before a tag or public release, also run the manual Telegram checklist in `docs/manual-test-plan.md` against the exact commit or published asset being released.
 
 ## Documentation Ownership
@@ -172,19 +181,22 @@ The `docs/` tree in this repository is the source of truth for documentation con
 
 ## Deployment And Operator Checks
 
-This service is deployed by placing the published binary and local settings on an operator-owned machine. It is not a self-updating daemon.
+This service is deployed either as a portable/manual installation or as the public Debian package. The primary process is not a self-updating daemon. Debian installs include a separate root-owned `codex-telegram-updater` service that consumes the bounded request written by Telegram; the primary process still never executes package-manager or service-manager commands.
 
 Operator checklist:
 
-1. Verify the published asset checksum.
-2. Confirm `codex --version` and an interactive `codex` command work for the same account that runs the bot.
-3. Confirm `appsettings.Local.json` is loaded from the intended directory.
-4. Confirm `CodexTelegram:Workspace:DataRoot` points to the intended durable state folder.
-5. Start with `--run`.
-6. In Telegram, run `/whoami`, `/doctor`, `/project current`, `/status`, `/usage`, `/output mode`, `/outbound`, and `/tail`.
-7. Run a short private-chat prompt before enabling any group or forum workflow.
+1. Verify the published binary checksum.
+2. Download and extract the matching Linux webroot archive when installing Linux; confirm `wwwroot/index.html` exists before starting the service.
+3. Confirm `codex --version` and an interactive `codex` command work for the same account that runs the bot.
+4. Confirm `appsettings.Local.json` is loaded from the intended directory.
+5. Confirm `CodexTelegram:Workspace:DataRoot` points to the intended durable state folder.
+6. Start with `--run`.
+7. In Telegram, run `/whoami`, `/doctor`, `/project current`, `/status`, `/usage`, `/output mode`, `/outbound`, and `/tail`.
+8. Run a short private-chat prompt before enabling any group or forum workflow.
 
 For restarts, stop the process through the terminal or supervisor, start it again from the same working directory, then verify `/project current`, `/status`, and `/tail`.
+
+For Debian, host-update readiness includes the packaged updater executable, path watcher, stable package-owned installation path, rollback cache, service restart, and `/health` verification. Validate the complete package on a disposable host with a disposable bot token before enabling host updates on an operator instance. Portable/manual installs still require a separately managed updater or should leave `CodexTelegram:HostUpdate:Enabled` disabled.
 
 ## Troubleshooting
 

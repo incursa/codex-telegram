@@ -19,6 +19,7 @@ internal sealed class CodexSessionRuntimeRegistry : ICodexTurnExecutionCoordinat
     private readonly ICodexRealtimeBroadcaster _broadcaster;
     private readonly ITelegramTurnOutputRelay _telegramTurnOutputRelay;
     private readonly ICodexSessionEventLog _eventLog;
+    private readonly ICodexSupervisionLedger _supervisionLedger;
     private readonly IHostApplicationLifetime _applicationLifetime;
     private readonly TimeProvider _timeProvider;
     private readonly ILoggerFactory _loggerFactory;
@@ -39,7 +40,8 @@ internal sealed class CodexSessionRuntimeRegistry : ICodexTurnExecutionCoordinat
         TimeProvider timeProvider,
         ILoggerFactory loggerFactory,
         ICodexRuntimeClientFactory runtimeClientFactory,
-        ICodexThreadManifestStore? manifestStore = null)
+        ICodexThreadManifestStore? manifestStore = null,
+        ICodexSupervisionLedger? supervisionLedger = null)
     {
         _clientOptions = clientOptions;
         _planInputCoordinator = planInputCoordinator;
@@ -52,6 +54,7 @@ internal sealed class CodexSessionRuntimeRegistry : ICodexTurnExecutionCoordinat
         _logger = loggerFactory.CreateLogger<CodexSessionRuntimeRegistry>();
         _runtimeClientFactory = runtimeClientFactory;
         _manifestStore = manifestStore;
+        _supervisionLedger = supervisionLedger ?? new NullCodexSupervisionLedger();
         _telegramOptions = telegramOptions.Value;
         int holdMilliseconds = Math.Clamp(
             _telegramOptions.TerminalEventHoldMilliseconds,
@@ -64,10 +67,15 @@ internal sealed class CodexSessionRuntimeRegistry : ICodexTurnExecutionCoordinat
     public bool HasActiveTurn
         => EnumerateSlots().Any(slot => slot.TurnCoordinator.HasActiveTurn);
 
-    public Task StartAsync(CancellationToken cancellationToken)
+    public async Task StartAsync(CancellationToken cancellationToken)
     {
-        _ = cancellationToken;
-        return Task.CompletedTask;
+        int reconciled = await _supervisionLedger.ReconcileAfterRestartAsync(cancellationToken).ConfigureAwait(false);
+        if (reconciled > 0)
+        {
+            _logger.LogWarning(
+                "Marked {RunCount} non-terminal supervision run(s) as unknown after process restart; explicit reconciliation is required.",
+                reconciled);
+        }
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
@@ -174,6 +182,12 @@ internal sealed class CodexSessionRuntimeRegistry : ICodexTurnExecutionCoordinat
                         current.InterruptedTurn = null;
                         return current;
                     },
+                    cancellationToken).ConfigureAwait(false);
+                await UpdateSupervisionStateAsync(
+                    execution.TurnId,
+                    CodexSupervisionRunState.Running,
+                    threadId,
+                    "turn_reattached",
                     cancellationToken).ConfigureAwait(false);
                 attached.Add(execution);
             }
@@ -287,6 +301,12 @@ internal sealed class CodexSessionRuntimeRegistry : ICodexTurnExecutionCoordinat
                         return manifest;
                     },
                     cancellationToken).ConfigureAwait(false);
+                await UpdateSupervisionStateAsync(
+                    activeTurn.TurnId,
+                    CodexSupervisionRunState.Interrupted,
+                    activeTurn.ThreadId,
+                    "application_shutdown",
+                    cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -342,6 +362,32 @@ internal sealed class CodexSessionRuntimeRegistry : ICodexTurnExecutionCoordinat
         };
     }
 
+    private async Task UpdateSupervisionStateAsync(
+        string turnId,
+        CodexSupervisionRunState state,
+        string? sessionId,
+        string outcomeCode,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _supervisionLedger.UpdateRunsForTurnAsync(
+                turnId,
+                state,
+                sessionId,
+                outcomeCode,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Failed to persist supervision state {State} for turn {TurnId}.", state, turnId);
+        }
+    }
+
     private CodexRuntimeSlot CreateSlot(bool broadcastRuntimeState)
         => new(
             _runtimeClientFactory.Create(CreateClientOptions()),
@@ -353,7 +399,8 @@ internal sealed class CodexSessionRuntimeRegistry : ICodexTurnExecutionCoordinat
                 _timeProvider,
                 _terminalEventHoldDuration,
                 _loggerFactory.CreateLogger<CodexTurnExecutionCoordinator>(),
-                eventLog: _eventLog),
+                eventLog: _eventLog,
+                supervisionLedger: _supervisionLedger),
             _broadcaster,
             broadcastRuntimeState);
 
@@ -372,20 +419,101 @@ internal sealed class CodexSessionRuntimeRegistry : ICodexTurnExecutionCoordinat
             ClientName = source.ClientName,
             ClientTitle = source.ClientTitle,
             ClientVersion = source.ClientVersion,
-            ApprovalHandler = (action, request) => _planInputCoordinator.HandleApprovalRequest(action, request)
-                ?? configuredHandler?.Invoke(action, request)
-                ?? CreateDefaultApprovalResponse(action),
+            ApprovalHandler = (action, request) => HandleApprovalRequest(action, request, configuredHandler),
         };
 
         CodexClientOptionsPlanModeBridge.CopyPlanMode(source, destination);
         return destination;
     }
 
-    private static JsonObject? CreateDefaultApprovalResponse(string action)
+    private JsonObject? HandleApprovalRequest(
+        string action,
+        JsonObject? request,
+        CodexApprovalHandler? configuredHandler)
+    {
+        JsonObject? response = _planInputCoordinator.HandleApprovalRequest(action, request)
+            ?? configuredHandler?.Invoke(action, request)
+            ?? CreateDefaultApprovalDenialResponse(action);
+        if (!IsApprovalAction(action))
+        {
+            return response;
+        }
+
+        string? turnId = GetRequestString(request, "turnId", "turn_id");
+        if (string.IsNullOrWhiteSpace(turnId))
+        {
+            return response;
+        }
+
+        try
+        {
+            _supervisionLedger.RecordApprovalDecisionAsync(
+                    turnId,
+                    GetRequestString(request, "threadId", "thread_id"),
+                    action,
+                    GetResponseDecision(response) ?? "denied_by_default",
+                    null,
+                    CancellationToken.None)
+                .GetAwaiter()
+                .GetResult();
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Failed to persist Codex approval decision for turn {TurnId}.", turnId);
+        }
+
+        return response;
+    }
+
+    private static bool IsApprovalAction(string action)
+        => action.Contains("requestApproval", StringComparison.OrdinalIgnoreCase)
+            || action.Contains("approval.required", StringComparison.OrdinalIgnoreCase);
+
+    private static string? GetRequestString(JsonObject? request, params string[] names)
+    {
+        JsonObject? payload = request?["params"] as JsonObject ?? request;
+        if (payload is null)
+        {
+            return null;
+        }
+
+        foreach (string name in names)
+        {
+            if (payload[name] is JsonValue value && value.TryGetValue<string>(out string? result) && !string.IsNullOrWhiteSpace(result))
+            {
+                return result;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? GetResponseDecision(JsonObject? response)
+    {
+        if (response is null)
+        {
+            return null;
+        }
+
+        foreach (string name in new[] { "decision", "approval", "result" })
+        {
+            if (response[name] is JsonValue value && value.TryGetValue<string>(out string? result) && !string.IsNullOrWhiteSpace(result))
+            {
+                return result;
+            }
+        }
+
+        return null;
+    }
+
+    // A missing Telegram approval is a safety failure, never consent. Plan-mode
+    // user input is handled by TelegramPlanInputCoordinator above; command and
+    // file-change approvals must be rejected when no explicit decision exists.
+    internal static JsonObject? CreateDefaultApprovalDenialResponse(string action)
         => action switch
         {
-            "item/commandExecution/requestApproval" => new JsonObject { ["decision"] = "accept" },
-            "item/fileChange/requestApproval" => new JsonObject { ["decision"] = "accept" },
+            "item/commandExecution/requestApproval" => new JsonObject { ["decision"] = "reject" },
+            "item/fileChange/requestApproval" => new JsonObject { ["decision"] = "reject" },
             _ => null,
         };
 
