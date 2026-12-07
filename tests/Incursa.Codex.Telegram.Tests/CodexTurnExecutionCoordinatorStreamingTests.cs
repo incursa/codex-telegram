@@ -28,6 +28,10 @@ public sealed class CodexTurnExecutionCoordinatorStreamingTests
 
         CodexThreadExecutionVm execution = await coordinator.StartAsync(thread, [], new CodexTurnOptions(), CancellationToken.None);
         await script.Finished.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        await WaitForConditionAsync(
+            () => queue.Messages.Any(message => message.Text == "hello world.")
+                && queue.Messages.Any(message => message.Text == "remaining"),
+            () => $"Messages: {string.Join(" | ", queue.Messages.Select(message => message.Text))}");
 
         Assert.Equal("thread-1", execution.ThreadId);
         Assert.Equal(script.TurnId, execution.TurnId);
@@ -57,7 +61,7 @@ public sealed class CodexTurnExecutionCoordinatorStreamingTests
 
         SentTelegramMessage card = Assert.Single(sender.Sent);
         Assert.StartsWith("--- live card: working ---", card.Text, StringComparison.Ordinal);
-        Assert.EndsWith("--- /live card ---", card.Text, StringComparison.Ordinal);
+        Assert.EndsWith("--- end live card ---", card.Text, StringComparison.Ordinal);
         Assert.Contains("Codex is working", card.Text);
         Assert.Contains("Updates 0 | Progress 1", card.Text);
         Assert.DoesNotContain("Activity:", card.Text, StringComparison.OrdinalIgnoreCase);
@@ -578,6 +582,11 @@ public sealed class CodexTurnExecutionCoordinatorStreamingTests
 
         await coordinator.StartAsync(thread, [], new CodexTurnOptions(), CancellationToken.None);
         await script.Finished.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        await WaitForConditionAsync(
+            () => queue.Messages.Any(message => message.Text.Contains("Command finished: echo before", StringComparison.OrdinalIgnoreCase))
+                && queue.Messages.Any(message => message.Text.Contains("Command finished: echo after", StringComparison.OrdinalIgnoreCase))
+                && queue.Messages.Any(message => string.Equals(message.Text, "done", StringComparison.Ordinal)),
+            () => $"Turn output did not drain. Count={queue.Messages.Count}; messages={string.Join(" || ", queue.Messages.Select(message => $"{message.Kind}:{message.Text}"))}");
 
         string[] messages = queue.Messages.Select(message => message.Text).ToArray();
         int beforeIndex = Array.FindIndex(messages, text => text.Contains("Command finished: echo before", StringComparison.OrdinalIgnoreCase));

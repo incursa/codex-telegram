@@ -1,3 +1,7 @@
+---
+title: "Development"
+---
+
 # Development
 
 This guide is for contributors who want to build, test, package, or change the source code. If you only want to install and use the bot, start with [README.md](../README.md).
@@ -7,7 +11,9 @@ This guide is for contributors who want to build, test, package, or change the s
 1. .NET 10 SDK matching [global.json](../global.json).
 2. A local `codex` executable if you want end-to-end manual testing.
 3. A Telegram bot token and numeric Telegram user ID for live manual checks.
-4. `OPENAI_API_KEY` and `ffmpeg` only if you are testing voice transcription.
+4. `OPENAI_API_KEY` and `ffmpeg` only if you are testing voice transcription. `OpenAI:RequestTimeoutSeconds` controls the bounded wait for the transcription API (900 seconds by default).
+
+The app does not own Codex authentication. Development tests should use a disposable or explicitly selected Codex account/context; do not add Codex auth files to the repository or test artifacts. When testing two bot instances, isolate their settings/state roots and, if needed, their Codex auth contexts.
 
 ## Restore, Build, And Test
 
@@ -43,9 +49,26 @@ The publish script writes:
 1. The self-contained binary.
 2. A `.sha256` checksum file.
 3. `LICENSE.txt`.
-4. `appsettings.Local.json` when one already exists in the publish output, or when an ignored repository-root local settings file exists.
+4. The published `wwwroot` directory used by a local run.
+5. `appsettings.Local.json` when one already exists in the publish output, or when an ignored repository-root local settings file exists.
 
 Other runtime identifiers can be passed with `-Runtime`, for example `linux-x64` or `osx-arm64`, when the .NET SDK has the required runtime packs.
+
+Build the Debian package on Linux after the normal restore/build checks:
+
+```powershell
+./scripts/Build-DebianPackage.ps1 -Configuration Release -Architecture amd64
+```
+
+The package installs the bot under `/usr/lib/codex-telegram`, operator settings under `/etc/codex-telegram`, durable state under `/var/lib/codex-telegram`, and the last-known-good rollback package under `/var/cache/codex-telegram/rollback`. It includes the separate `codex-telegram-updater` executable and systemd path/service units. The package build does not publish to an APT repository; repository signing and publication remain release-infrastructure responsibilities.
+
+Validate the Linux release-style package, including the matching webroot archive, clean installation, static HTTP serving, and the intended non-root `ProtectSystem=strict` service boundary:
+
+```powershell
+.\scripts\Test-LinuxReleasePackaging.ps1
+```
+
+On Windows this uses the configured WSL distribution; on Linux it requires `systemd-run`, `curl`, `tar`, and permission to start a transient service. The check is intentionally separate from the local `Publish.ps1` output because the fleet installer receives the binary and webroot archive as separate release assets.
 
 If the published executable is already running from the output directory, Windows will lock the existing binary and `dotnet publish` cannot replace it. Stop that process first, or opt in to the script-managed stop:
 
@@ -54,6 +77,8 @@ If the published executable is already running from the output directory, Window
 ```
 
 `-StopRunningProcess` only targets a process whose executable path exactly matches the publish output binary.
+
+The Mini App is a static frontend under `src/Incursa.Codex.Telegram/wwwroot`. Its bootstrap is session-first: it projects the conversation's selected session, observed active-turn status, Codex-backed goal state, owning-worker model/thinking catalog, account quota windows/history, and global instruction application state. Authenticated writes are limited to renaming the current session, goal lifecycle, next-turn model/thinking settings, selecting a secondary session, and saving the shared global instruction profile; prompts and approvals remain in Telegram. Global instruction and quota history files live in the operator-owned data root. When changing its layout or Telegram WebApp integration, validate the actual served page at compact, full-height, and fullscreen viewport sizes. Check horizontal overflow, dynamic safe-area padding, the viewport badge, the fullscreen control, activation/reopen refresh behavior, the current-session and no-session states, status labels, settings acceptance text, global-instruction safe-boundary messaging, quota sparklines, and keyboard access with a real browser harness when available; a successful .NET publish does not establish frontend behavior. The staged product contract is in [mini-app-roadmap.md](mini-app-roadmap.md).
 
 ## Release-Readiness Gate
 
@@ -68,10 +93,12 @@ That gate includes:
 1. Release build.
 2. Unit tests.
 3. Telegram fuzz corpus.
-4. Format verification.
+4. Format verification for this repository's source and tests.
 5. Package vulnerability reporting.
 6. Tracked-file secret scan.
 7. Publish verification unless `-SkipPublish` is used.
+
+This is repository evidence, not live integration evidence. It does not validate a real Telegram token, BotFather profile/privacy settings, group delivery, or Codex account authentication. Add the result of [manual-test-plan.md](manual-test-plan.md) separately when making those claims.
 
 Run the tracked-file secret scan directly when needed:
 
@@ -103,7 +130,7 @@ Pull requests and pushes to `main` run build, format, vulnerability-report, unit
 
 Pushes to `main` also publish short-retention artifacts for Windows x64, Linux x64, and macOS arm64.
 
-Tag pushes that start with `v` create a GitHub Release and upload the published artifacts with generated release notes.
+Tag pushes that start with `v` create a GitHub Release and upload the published artifacts with generated release notes. Linux tag builds additionally archive the published `wwwroot` directory as `codex-telegram-linux-x64-webroot.tar.gz`, build the `codex-telegram_<version>_amd64.deb` package containing the root-owned updater, attest the archive, and verify the release asset set before creation. Publishing that `.deb` into the eventual public APT feed remains a separate repository-infrastructure step.
 
 ## Documentation Expectations
 
@@ -117,3 +144,10 @@ Update docs when a change affects:
 6. Public support boundaries.
 
 Keep the README user-facing. Put source, test, and contribution workflow details here or in [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+Ownership boundaries matter when changing docs:
+
+1. The app owns command parsing, callback behavior, and `/help`.
+2. Guided setup may apply the app-owned command list and menu button through the Bot API once; BotFather remains the manual path for profile text, privacy/group settings, and skipped/failed operations. There is no background synchronization.
+3. `CodexTelegram:Mode` owns workspace scope (`GeneralPurpose` or `Repository`), while `TelegramOutput:PresentationMode` owns Telegram output presentation.
+4. Use slash-command fallbacks in examples when a button or command picker may be unavailable.

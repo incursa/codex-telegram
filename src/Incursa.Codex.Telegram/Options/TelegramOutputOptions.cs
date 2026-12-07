@@ -1,10 +1,27 @@
 namespace Incursa.Codex.Telegram.Options;
 
 /// <summary>
+/// Text representation used for Telegram text sends and edits.
+/// </summary>
+public enum TelegramTextFormat
+{
+    /// <summary>Send text literally with Telegram's legacy plain-text behavior.</summary>
+    PlainText,
+
+    /// <summary>Use the constrained MarkdownV2 formatter for safe emphasis, links, and code blocks.</summary>
+    SafeMarkdownV2,
+}
+
+/// <summary>
 /// Controls how Codex turn output is presented in Telegram.
 /// </summary>
 public enum TelegramOutputPresentationMode
 {
+    /// <summary>
+    /// Keep normal output quiet, send final output durably, and publish sparse "still working" pulses while a turn is active.
+    /// </summary>
+    Compact,
+
     /// <summary>
     /// Send progress and update events as durable Telegram messages according to existing filters.
     /// </summary>
@@ -19,6 +36,11 @@ public enum TelegramOutputPresentationMode
     /// Suppress normal progress and update chatter, sending only high-priority durable events.
     /// </summary>
     FinalOnly,
+
+    /// <summary>
+    /// Publish concise internal milestones, final/high-priority output, and sparse "still working" pulses for ordinary updates.
+    /// </summary>
+    Balanced,
 }
 
 /// <summary>
@@ -27,9 +49,15 @@ public enum TelegramOutputPresentationMode
 public sealed class TelegramOutputOptions
 {
     /// <summary>
+    /// Gets or sets the text representation used for outbound text. PlainText
+    /// preserves the pre-formatting behavior and is the default.
+    /// </summary>
+    public TelegramTextFormat TextFormat { get; set; } = TelegramTextFormat.PlainText;
+
+    /// <summary>
     /// Gets or sets the configured presentation mode for Codex turn output.
     /// </summary>
-    public TelegramOutputPresentationMode PresentationMode { get; set; } = TelegramOutputPresentationMode.LiveCard;
+    public TelegramOutputPresentationMode PresentationMode { get; set; } = TelegramOutputPresentationMode.Compact;
 
     /// <summary>
     /// Gets or sets the number of days operational turn history should be retained.
@@ -50,6 +78,11 @@ public sealed class TelegramOutputOptions
     /// Gets or sets the minimum seconds between non-critical live card edits.
     /// </summary>
     public int LiveCardMinEditIntervalSeconds { get; set; } = 3;
+
+    /// <summary>
+    /// Gets or sets the minimum seconds between compact "still working" pulses.
+    /// </summary>
+    public int CompactPulseIntervalSeconds { get; set; } = 45;
 }
 
 /// <summary>
@@ -86,4 +119,14 @@ public static class TelegramOutputLimits
     /// Maximum allowed live card edit throttle in seconds.
     /// </summary>
     public const int MaxLiveCardEditIntervalSeconds = 30;
+
+    /// <summary>
+    /// Minimum allowed compact pulse interval in seconds.
+    /// </summary>
+    public const int MinCompactPulseIntervalSeconds = 30;
+
+    /// <summary>
+    /// Maximum allowed compact pulse interval in seconds.
+    /// </summary>
+    public const int MaxCompactPulseIntervalSeconds = 120;
 }
