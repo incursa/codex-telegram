@@ -1,3 +1,5 @@
+using Incursa.Codex.Telegram.Options;
+
 namespace Incursa.Codex.Telegram.Configuration;
 
 /// <summary>
@@ -10,6 +12,7 @@ namespace Incursa.Codex.Telegram.Configuration;
 /// <param name="OpenAiApiKeyConfigured">Whether an OpenAI API key is configured.</param>
 /// <param name="OpenAiModel">Configured OpenAI transcription model.</param>
 /// <param name="OpenAiFfmpegPath">Configured ffmpeg executable path.</param>
+/// <param name="OpenAiRequestTimeoutSeconds">Maximum OpenAI transcription request time.</param>
 /// <param name="MinAudioDurationSeconds">Minimum accepted Telegram audio duration.</param>
 /// <param name="MaxAudioDurationSeconds">Maximum accepted Telegram audio duration.</param>
 /// <param name="CodexPathOverride">Configured Codex executable override from the Codex section.</param>
@@ -24,6 +27,10 @@ namespace Incursa.Codex.Telegram.Configuration;
 /// <param name="Sandbox">Default Codex sandbox mode.</param>
 /// <param name="ApprovalMode">Default Codex approval mode.</param>
 /// <param name="NetworkAccessEnabled">Default Codex network-access setting.</param>
+/// <param name="Mode">Configured host workspace mode.</param>
+/// <param name="RepositoryRoot">Configured repository root.</param>
+/// <param name="RepositoryDisplayLabel">Configured repository display label.</param>
+/// <param name="InstanceId">Optional local state instance identifier.</param>
 internal sealed record LocalSettingsSnapshot(
     bool TelegramEnabled,
     bool TelegramTokenConfigured,
@@ -32,6 +39,7 @@ internal sealed record LocalSettingsSnapshot(
     bool OpenAiApiKeyConfigured,
     string? OpenAiModel,
     string? OpenAiFfmpegPath,
+    int? OpenAiRequestTimeoutSeconds,
     int? MinAudioDurationSeconds,
     int? MaxAudioDurationSeconds,
     string? CodexPathOverride,
@@ -45,4 +53,8 @@ internal sealed record LocalSettingsSnapshot(
     string? PlanModeReasoningEffort,
     string? Sandbox,
     string? ApprovalMode,
-    bool? NetworkAccessEnabled);
+    bool? NetworkAccessEnabled,
+    CodexTelegramMode Mode,
+    string? RepositoryRoot,
+    string? RepositoryDisplayLabel,
+    string? InstanceId);

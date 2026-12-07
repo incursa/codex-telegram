@@ -1,3 +1,7 @@
+---
+title: "Getting Started"
+---
+
 # Getting Started
 
 This is the operator guide for a fresh install of `Incursa.Codex.Telegram`.
@@ -12,7 +16,20 @@ The flow is:
 5. Start the bot in private chat first.
 6. Add group and forum-topic support only after the private flow works.
 
+If voice transcription was not configured in the CLI wizard, send `/setup openai-key` from the allowlisted private chat and follow the one-message prompt. The key message is deleted before local save; use `/setup cancel` to abort.
+
 After that first setup succeeds, use [usage.md](usage.md) for the normal day-to-day operator workflow.
+
+## Choose A Workspace Mode
+
+`CodexTelegram:Mode` is independent of the Telegram chat type and output presentation mode:
+
+| Value | Use it for | Configuration |
+| --- | --- | --- |
+| `GeneralPurpose` | One personal bot that can browse and select among several local repositories. This is the default. | `CodexTelegram:Workspace:WorkspaceRoots` and, preferably, an explicit `CodexTelegram:Context:WorkingDirectory`. |
+| `Repository` | A dedicated bot instance constrained to one repository. | `CodexTelegram:RepositoryRoot`; `CodexTelegram:RepositoryDisplayLabel` is optional. |
+
+In `Repository` mode, treat `RepositoryRoot` as the source of truth for the instance's project boundary. Do not rely on the process current directory as an implicit repository. In either mode, configure a separate `CodexTelegram:Workspace:DataRoot` for each running instance.
 
 ## What This App Does
 
@@ -33,6 +50,45 @@ It does not:
 3. Bundle an OpenAI API key.
 4. Bundle optional audio tools such as `ffmpeg`.
 5. Remove the need for a local machine where the bot will run.
+
+## Optional Telegram Mini App Preview
+
+The host includes a disabled-by-default Mini App companion surface. It opens directly on the session selected in that Telegram conversation and is a settings/live-status panel for that session: session identity, observed activity, goal, model/thinking settings, account quota usage, and shared global instructions. There is no prompt composer or alternate conversation workflow; prompts and approvals remain in Telegram. Review, worker, handoff, and fleet surfaces remain secondary capabilities documented in the staged [supervision workspace roadmap](mini-app-roadmap.md).
+
+To try it locally, add the following to `appsettings.Local.json` or user secrets:
+
+```json
+{
+  "TelegramMiniApp": {
+    "Enabled": true,
+    "ListenUrl": "http://127.0.0.1:5287",
+    "PublicUrl": "https://your-https-host.example/",
+    "InitDataMaxAgeSeconds": 900,
+    "BrowserPairingEnabled": false,
+    "BrowserPairingLifetimeMinutes": 10,
+    "BrowserSessionLifetimeHours": 12
+  }
+}
+```
+
+Telegram requires the Mini App URL to be HTTPS and reachable from the Telegram client. For a real Telegram test, put the local listener behind an operator-controlled HTTPS reverse proxy or Cloudflare Tunnel, then configure that URL as the bot's menu button through BotFather. A temporary Cloudflare test can use `cloudflared tunnel --url http://127.0.0.1:5287`; use a named tunnel and stable hostname for ongoing operation. Keep `TelegramBot:AllowedUserIds` populated; the Mini App validates Telegram's signed initialization data and applies the same user allowlist. `PublicUrl` is recorded for operator setup and is not a credential.
+
+Telegram can present the same Mini App in different webview modes depending on how it was launched. The bot profile's Main Mini App and the chat menu button are separate Telegram launch paths, so one may appear full-height while another initially appears compact. The dashboard handles compact, full-height, and true fullscreen presentation: it expands to the maximum available height when Telegram permits it, respects dynamic and content safe areas, and exposes a `Fullscreen` action when the Telegram client supports true fullscreen. The `Webview` badge shows the current presentation (`Compact`, `Full height`, or `Full screen`).
+
+The current Mini App exposes bounded session settings actions. Renaming, goal changes, and model/thinking changes are authenticated to the conversation's current session; model/thinking changes during an active turn are labeled for the next turn. Global instructions are saved as a shared host profile and are applied at a new session or the next supported safe boundary—saving them never sends a prompt or interrupts work. Use the Telegram chat for creating sessions, changing projects, sending prompts, steering turns, approvals, retries, and cancellation. Failed refreshes show disconnected or stale state; sample data is only available with an explicit `?preview=1` query string. Do not expose the listener beyond the intended HTTPS proxy or tunnel.
+
+To allow the same dashboard in a normal browser, set `BrowserPairingEnabled` to `true`. Open the Mini App URL in that browser, copy its short-lived pairing code, and send `/pair <code>` to the bot in the authorized private Telegram chat. The browser receives a time-limited session without weakening Telegram authorization; use `/pair status` to inspect sessions and `/pair revoke` to revoke all browser sessions for the Telegram user. Pairing is disabled by default.
+
+Each host also has a local worker identity used by task-workspace scheduling. Configure `CodexTelegram:Worker:WorkerId` and `DisplayName` when you want stable operator-facing names; otherwise the host generates and persists an ID in `codex-worker-state.json`. `MaxConcurrentTasks` bounds leases on that worker. Use `/worker status` or the Mini App Workers card to inspect readiness and capacity. Explicitly confirm Drain before maintenance so new task claims stop while current work remains untouched; Resume re-enables claims. The Mini App applies the same local control or authenticated coordinator relay for admitted remote workers.
+
+Task recipes are inspectable, versioned configuration under `CodexTelegram:Recipes`. The built-in recipes are `investigate-tests`, `review-branch`, and `implement-issue`; inspect them with `/recipe list` and `/recipe <id>`. Select one while creating an isolated task, for example `/task new Fix login | main | implement-issue`. The selected recipe's session instructions are applied at Codex session creation and its ID/version/objective are retained with the task. Recipes do not grant authorization or bypass Telegram approvals.
+
+To register several isolated hosts with one self-hosted coordinator, enable `CodexTelegram:Coordinator:Enabled` on the coordinator and provide a private token. On each worker, enable `WorkerRegistrationEnabled`, point `Url` at the coordinator's base HTTPS URL, set `Worker:ControlPlaneUrl` to that worker's private endpoint, and provide the same token. Configure exact `AllowedWorkerIds` on the coordinator when you want explicit worker admission. The coordinator shows fresh worker readiness and lease capacity in the Mini App; its confirmed Drain/Resume controls relay only bounded worker state changes and do not receive Codex credentials or execute tasks on behalf of a worker. In Repository mode, configure the same admitted repository root on the worker, then use `/task remote <workerId> [name] [| baseRef] [| recipeId]` to provision a task there. The worker owns its local worktree, session, lease, and Codex execution. After provisioning, `/send <text>`, normal prompts with bounded attachments, Plan mode, `/steer`, `/stop`, and confirmed `/kill` can use the authenticated relay. Model/reasoning and goal controls use separate authenticated worker operations. Plan mode with attachments is not supported remotely. `/task status` and confirmed `/task release`/`discard` also execute on the worker and return bounded workspace evidence; remote review/file actions remain separate follow-up capabilities.
+The Telegram-authenticated Mini App also provides fleet rollout planning when worker updates are enabled. Enter the exact target version, package SHA-256, required capabilities, and selected WorkerIds; then advance one drained, idle worker at a time. The external installer remains responsible for staging into the protected installation, restarting the service, and posting `/api/worker/v1/update/complete`. Paired browsers may inspect rollout state but cannot invoke rollout actions.
+
+Worker updates are staged separately from installation. Configure `CodexTelegram:Updates` only when the package path, target version, SHA-256, staging root, installer token, and required capabilities are known. Drain the worker, wait for its lease count to reach zero, then run `/worker update stage confirm` from the authorized private chat. The command verifies and stages the package plus a last-known-good rollback executable; it never replaces the running binary. The external service installer applies the staged package, verifies version and health, and POSTs the result to `/api/worker/v1/update/complete` using the installer token. Use `/worker update status` to inspect the bounded local evidence and `/worker update rollback confirm` to stage the captured rollback package after a failed health check.
+
+The primary host has a separate, disabled-by-default handoff at `CodexTelegram:HostUpdate`. Debian installs include the root-owned `codex-telegram-updater` service and enable the path watcher; portable/manual installs need an equivalent operator-owned updater. From the authorized private chat, wait for active turns to finish, run `/worker drain confirm`, wait for zero active leases, then use `/update status` and `/update confirm`. The bot records the request and later reports the updater's health or rollback result; it never runs APT, `dpkg`, `systemctl`, or shell commands itself. The helper uses the same package transaction as ordinary `apt upgrade`, so a normal terminal upgrade remains an independent recovery path. See [operations.md](operations.md#host-updates) for the request/state contract.
 
 ## Before You Start
 
@@ -145,7 +201,7 @@ Use this when:
 2. You want a guided setup path.
 3. You do not want to memorize every config key immediately.
 
-When no local settings file exists yet, the first-run wizard asks for the Telegram token, validates it with Telegram, captures your admin user ID from a private bot message, optionally stores an OpenAI key for voice notes, and asks for explicit workspace roots.
+When no local settings file exists yet, the first-run wizard asks you to choose `GeneralPurpose` or `Repository`, validates the repository/workspace and local data root, then validates the Telegram token, captures your admin user ID from a private bot message, optionally stores an OpenAI key for voice notes, and offers the app-owned command/profile setup.
 
 The menu has sections for:
 
@@ -153,11 +209,26 @@ The menu has sections for:
 2. OpenAI transcription.
 3. Codex runtime, including separate plan-mode thinking defaults.
 4. Workspaces.
+5. Workspace mode and repository binding.
 
 The Workspaces section is where you tell the bot which local folders are safe for project selection. Use a parent source directory such as `C:\src`, `~/src`, or `/Users/you/src` when most repositories live together; use specific repository paths when you want tighter scope. The local data root is separate and stores the persisted project catalog, conversation bindings, queued prompts, and thread manifests.
 The model prompts are picker-based for the common cases, so you can choose a known transcription model, a default Codex model, or a thinking-effort preset without typing blind. When Codex is reachable, the picker uses the live model list and the model's reported effort choices; otherwise it falls back to curated examples. Custom values are still allowed when you need them.
 
 The menu understands `!clear` when a field prompt says it can be cleared.
+
+### Wizard outcomes
+
+Treat the wizard's ending message as an outcome, not as proof that every integration is ready:
+
+| Outcome | Meaning | Next action |
+| --- | --- | --- |
+| `First-time setup is saved` | The local settings file was written and the normal menu can open. | Review the displayed mode, repository/workspace, Codex executable, and allowlist, then start the bot. |
+| Telegram token validated and user ID captured | Telegram answered the token check and the wizard observed the exact setup code in a private message. | Confirm the numeric ID before saving; this is setup evidence, not a full conversation smoke test. |
+| Token saved after validation warning | The wizard could not validate the token but you explicitly chose to save it. | Fix connectivity/token configuration and run `/doctor` after starting; do not call setup complete based on this path alone. |
+| Automatic user capture timed out or was skipped | No qualifying private setup message was observed. | Enter the numeric ID manually, or run `/whoami` as the documented fallback while the allowlist is empty. |
+| Cancelled or unable to write settings | No usable setup file was produced. | Correct the path/permissions and rerun the wizard. |
+
+The wizard can optionally apply the app-owned command list, menu button, and operator-approved profile text through the Bot API. This is a one-time setup action, not background synchronization. Group-join setting, privacy mode, and any skipped or failed operation remain manual BotFather work; use [botfather.md](botfather.md).
 
 ### 3. User secrets
 
@@ -186,6 +257,8 @@ The configuration sources are layered in this order:
 5. Command-line arguments.
 
 Later sources win.
+
+The direct variables below are compatibility fallbacks. They are consulted only when the corresponding bound setting is empty; they do not override a non-empty value from the layered configuration sources. The app does not merge two values for an allowlist.
 
 The app also has a few direct environment-variable fallbacks for common secrets:
 
@@ -240,10 +313,15 @@ If you prefer to edit JSON by hand, this is a good starting point:
   "OpenAI": {
     "ApiKey": "replace-with-your-openai-api-key",
     "Model": "whisper-1",
-    "FfmpegPath": "ffmpeg"
+    "FfmpegPath": "ffmpeg",
+    "RequestTimeoutSeconds": 900
   },
   "CodexTelegram": {
     "InitializeOnStart": true,
+    "Mode": "GeneralPurpose",
+    "InstanceId": "personal",
+    "RepositoryRoot": "",
+    "RepositoryDisplayLabel": "",
     "TerminalEventHoldMilliseconds": 3000,
     "Context": {
       "WorkingDirectory": "C:\\src\\your-repo",
@@ -273,14 +351,18 @@ Configuration behavior:
 8. `OpenAI:Model` defaults to `whisper-1`.
 9. `OpenAI:BaseUrl` defaults to `https://api.openai.com/v1/`.
 10. `OpenAI:FfmpegPath` defaults to `ffmpeg`.
-11. `TelegramBot:MinAudioDurationSeconds` and `TelegramBot:MaxAudioDurationSeconds` reject suspiciously short or long Telegram audio before download.
-12. `CodexTelegram:InitializeOnStart` controls whether the Codex gateway initializes during startup. Leave it `true` for normal bot use.
-13. `CodexTelegram:TerminalEventHoldMilliseconds` controls how long the bot waits for late turn events after Codex reports completion.
-14. `CodexTelegram:Context:WorkingDirectory` is the default Codex working directory.
-15. `CodexTelegram:Context:ReasoningEffort` is the default reasoning effort for normal turns.
-16. `Codex:PlanMode:ReasoningEffort` is the separate default reasoning effort for plan turns.
-17. `CodexTelegram:Workspace:WorkspaceRoots` are the directories users may add as projects.
-18. The Codex submenu will query live model names and effort choices when the configured executable is reachable.
+11. `OpenAI:RequestTimeoutSeconds` defaults to 900 seconds (15 minutes), with a 30-second to 1-hour safety range.
+12. `TelegramBot:MinAudioDurationSeconds` and `TelegramBot:MaxAudioDurationSeconds` reject suspiciously short or long Telegram audio before download; the default maximum is 600 seconds (10 minutes).
+13. `CodexTelegram:InitializeOnStart` controls whether the Codex gateway initializes during startup. Leave it `true` for normal bot use.
+14. `CodexTelegram:TerminalEventHoldMilliseconds` controls how long the bot waits for late turn events after Codex reports completion.
+15. `CodexTelegram:Context:WorkingDirectory` is the default Codex working directory.
+16. `CodexTelegram:Context:ReasoningEffort` is the default reasoning effort for normal turns.
+17. `Codex:PlanMode:ReasoningEffort` is the separate default reasoning effort for plan turns.
+18. `CodexTelegram:Workspace:WorkspaceRoots` are the directories users may add as projects.
+19. `CodexTelegram:Mode` accepts `GeneralPurpose` or `Repository`; repository mode requires `CodexTelegram:RepositoryRoot`.
+20. `CodexTelegram:InstanceId` is an optional instance label used to partition the default local state location. Use an explicit `DataRoot` when state separation matters.
+21. `CodexTelegram:HostUpdate` is disabled by default. Enable it only after an external APT/systemd updater is installed; it writes a request file and never runs package-manager commands itself.
+22. The Codex submenu will query live model names and effort choices when the configured executable is reachable.
 
 ## First Launch Checklist
 
@@ -299,6 +381,8 @@ When you launch the app for the first time, work through this list in order.
 
 If the menu shows warnings, do not ignore them casually. They usually mean one of the required pieces is still missing.
 If you leave workspace roots or the default working directory unset, the runtime falls back to the process current directory. That fallback exists for development convenience only; public, shared, or recorded setups should use explicit roots and an explicit default working directory.
+
+For repository mode, an unset or invalid `RepositoryRoot` is a configuration failure, not a reason to fall back to an unrelated current directory.
 
 ## Run It
 
@@ -348,6 +432,19 @@ The GitHub Actions release workflow currently publishes:
 2. Linux x64.
 3. macOS arm64.
 
+### Two-instance example
+
+For two concurrent bots, create two BotFather bot accounts and keep their local configuration and state separate:
+
+```text
+C:\tools\codex-telegram-general\codex-telegram.exe
+C:\tools\codex-telegram-repo\codex-telegram.exe
+```
+
+The general-purpose instance can use `CodexTelegram:Mode=GeneralPurpose` with workspace roots such as `C:\src`. The repository instance can use `CodexTelegram:Mode=Repository`, `CodexTelegram:RepositoryRoot=C:\src\docs-repo`, and a different `CodexTelegram:Workspace:DataRoot`. Set distinct `InstanceId` values when using the default state-root convention. Never use the same Telegram token or `DataRoot` for both processes.
+
+The effective configuration order is `appsettings.json`, executable-local `appsettings.Local.json` (launch-directory fallback), user secrets, `CODEX_TELEGRAM_` environment variables, and command-line arguments. Direct `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS`, `TELEGRAM_ALLOWED_CHAT_IDS`, `OPENAI_API_KEY`, and `CODEX_PATH` values are consulted only when their corresponding setting is empty.
+
 ## Set Up Workspaces And Codex Defaults
 
 Workspaces are the directories the bot considers safe and intentional for project selection.
@@ -390,6 +487,8 @@ Suggested sequence:
 7. Try `/doctor`, `/tail`, `/status`, `/model`, and `/thinking`.
 
 If that flow works, the core integration is healthy.
+
+Label this result accurately: it is a live private-chat smoke result only when performed against a real bot and a real Codex installation. Unit tests, scripted Codex doubles, and a successful build do not prove Telegram delivery or Codex authentication.
 
 If the bot never replies, stop and check:
 
@@ -457,7 +556,8 @@ If voice transcription fails, check these first:
 1. `OpenAI:ApiKey`.
 2. `OpenAI:Model`.
 3. `OpenAI:FfmpegPath` if the failing audio format needs transcoding.
-4. Whether `ffmpeg` is actually available on the machine that runs the bot.
+4. `OpenAI:RequestTimeoutSeconds` if the transcription request needs more time than the configured limit.
+5. Whether `ffmpeg` is actually available on the machine that runs the bot.
 
 ## Command Reference
 
@@ -492,14 +592,18 @@ For a complete parameter-by-parameter reference, see [command-reference.md](comm
 | `/goal [objective|clear|pause|resume|complete]` | Shows or changes the selected session goal. | Use when you want Codex to track an explicit objective for the thread. |
 | `/tail [count]` | Shows recent output and keeps following the session. | Use while waiting on a live turn. |
 | `/status [sessionId]` | Shows session status and compact Codex usage when available. | Use when you want a quick health check. |
+| `/handoff [sessionId]` | Emits bounded task, run, command, and review context into Telegram. | Use when you want a reviewable handoff without transferring a workspace. |
 | `/usage` | Shows five-hour and weekly Codex usage and reset times. | Use when planning around Codex usage blocks. |
 | `/doctor` | Explains authorization, routing, active project/session, workspace roots, outbound queue state, and the next best action. | Use when setup, group routing, or output delivery feels unclear. |
 | `/outbound` | Shows outbound Telegram queue status. | Use when messages seem delayed or missing. |
 | `/stop [sessionId]` | Gracefully stops a session. | Use when you want to end work cleanly. |
 | `/restart confirm` | Explains that restart is managed outside this standalone process. | Use when you need the correct restart procedure for your terminal, service manager, or scheduled task. |
+| `/update status` / `/update confirm` | Inspects or requests a host update through the Debian updater service. | Use only on a Debian install with the updater enabled and the worker drained. |
 | `/kill <sessionId> confirm` | Hard-stops a session. | Use only when graceful stop is not enough. |
 | `/rename <sessionId> <new name>` | Renames a session. | Use to make a session list easier to scan later. |
 | `/forget <sessionId>` | Hides a stopped or exited session without deleting logs. | Use when you want to clean up the visible list. |
+
+Task workspace provisioning is available through the R3 task flow. Set CodexTelegram:Workspace:TaskWorktreeRoot to a writable operator-owned directory when using managed worktrees, and keep TaskDevelopmentPortRangeStart/TaskDevelopmentPortRangeEnd inside an unused local range. Use `/task new [name] [| baseRef]` after selecting a project; it creates a new Codex session in the allocated worktree and records the task against the current authorized Telegram conversation. For a coordinator, use `/task remote <workerId> [name] [| baseRef] [| recipeId]` after configuring the worker in Repository mode with the admitted repository root; this creates the worktree and session on that worker, and subsequent text/Plan/steer/stop/kill operations are forwarded through the authenticated worker boundary. Stop the session before `/task release <taskId> confirm`; `/task discard <taskId> confirm` is the separate explicit path for discarding dirty work. Remote workspace lifecycle is not relayed yet. The flow does not silently move an existing session or replay a prompt.
 
 There are also convenience behaviors that do not require a command:
 
@@ -559,11 +663,24 @@ The app also clamps several of those values to safe ranges at startup, so wildly
 
 `TelegramOutput` controls how Codex turn output is projected into Telegram:
 
-1. `TelegramOutput:PresentationMode` is `LiveCard` by default. Allowed values are `Verbose`, `LiveCard`, and `FinalOnly`.
-2. `TelegramOutput:HistoryRetentionDays` controls how long normalized operational history is retained in memory.
-3. `TelegramOutput:MaxHistoryEventsPerTurn` caps retained operational history for one turn.
-4. `TelegramOutput:CaptureProgressHistory` controls whether low-value progress text is retained instead of summarized.
-5. `TelegramOutput:LiveCardMinEditIntervalSeconds` throttles non-critical live-card edits.
+1. `TelegramOutput:PresentationMode` is `Compact` by default. Allowed values are `Compact`, `Verbose`, `LiveCard`, `Balanced`, and `FinalOnly`; `milestones` is a runtime alias for `Balanced`.
+2. `TelegramOutput:TextFormat` is `PlainText` by default. Set it to `SafeMarkdownV2` only for the constrained safe formatter; malformed or unsupported markup, unsupported transports, and unsafe chunk boundaries fall back to literal plain text.
+3. `TelegramOutput:HistoryRetentionDays` controls how long normalized operational history is retained in memory.
+4. `TelegramOutput:MaxHistoryEventsPerTurn` caps retained operational history for one turn.
+5. `TelegramOutput:CaptureProgressHistory` controls whether low-value progress text is retained instead of summarized.
+6. `TelegramOutput:LiveCardMinEditIntervalSeconds` throttles non-critical live-card edits.
+7. `TelegramOutput:CompactPulseIntervalSeconds` throttles compact still-working pulses.
+
+Proposed configuration example:
+
+```json
+{
+  "TelegramOutput": {
+    "PresentationMode": "Balanced",
+    "TextFormat": "SafeMarkdownV2"
+  }
+}
+```
 
 Use `/output mode` to inspect or temporarily change the runtime presentation mode. Use `/turn updates`, `/turn full`, `/turn progress`, and `/turn final` to inspect retained operational history without enabling debug capture.
 
@@ -626,6 +743,8 @@ Check these:
 3. `Codex:CodexPathOverride` is set if `codex` is not on `PATH`.
 4. `TelegramBot:CodexExecutablePath` is set if you prefer that config key.
 5. `CODEX_PATH` is correct if you are using the environment-variable fallback.
+
+The bot does not provision Codex authentication. Confirm authentication by running the same executable as the bot, under the same OS account and process environment. For two instances that need separate Codex identities, use separate OS accounts or a Codex-supported per-process auth location; do not put auth state in either `appsettings.Local.json` or a repository. The Telegram bot token and Codex auth are separate credentials.
 
 ### Voice notes fail
 

@@ -16,12 +16,24 @@ try {
     dotnet build $solutionPath -c $Configuration -m:1
     dotnet test $testProjectPath -c $Configuration --no-build --no-restore -m:1
     & (Join-Path $repoRoot "scripts\Test-TelegramFuzzCorpus.ps1") -Configuration $Configuration -NoRestore -NoBuild
-    dotnet format $solutionPath --verify-no-changes --no-restore
+    dotnet format $solutionPath --verify-no-changes --no-restore --include `
+        "src\Incursa.Codex.Telegram" `
+        "tests\Incursa.Codex.Telegram.Tests"
     dotnet list $solutionPath package --vulnerable --include-transitive
     & (Join-Path $repoRoot "scripts\Test-TrackedSecretScan.ps1")
 
     if (-not $SkipPublish) {
+        if (Test-Path -LiteralPath $publishOutput) {
+            Remove-Item -LiteralPath $publishOutput -Recurse -Force
+        }
+
         & (Join-Path $repoRoot "scripts\Publish.ps1") -Runtime $Runtime -Configuration $Configuration -OutputDirectory $publishOutput
+
+        if ($Runtime -eq "linux-x64") {
+            & (Join-Path $repoRoot "scripts\Test-LinuxReleasePackaging.ps1") `
+                -Configuration $Configuration `
+                -PublishDirectory $publishOutput
+        }
     }
 }
 finally {

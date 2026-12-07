@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using Incursa.Codex.Telegram.Configuration;
 using Incursa.Codex.Telegram.Options;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -23,6 +26,8 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
     private readonly TelegramBotOptions _options;
     private readonly TelegramInputOptions _inputOptions;
     private readonly ILogger<TelegramCodexBotHostedService> _logger;
+    private readonly IOpenAiCredentialSetupService _openAiCredentialSetup;
+    private readonly string _tempRoot;
     private readonly ConcurrentDictionary<TelegramMediaGroupKey, PendingTelegramMediaGroup> _pendingMediaGroups = new();
 
     public TelegramCodexBotHostedService(
@@ -33,7 +38,9 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
         ITelegramDebugTraceStore traceStore,
         IOptions<TelegramBotOptions> options,
         IOptions<TelegramInputOptions> inputOptions,
-        ILogger<TelegramCodexBotHostedService> logger)
+        ILogger<TelegramCodexBotHostedService> logger,
+        IOptions<CodexTelegramOptions>? codexOptions = null,
+        IOpenAiCredentialSetupService? openAiCredentialSetup = null)
     {
         _handler = handler;
         _sender = sender;
@@ -43,6 +50,10 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
         _options = options.Value;
         _inputOptions = inputOptions.Value;
         _logger = logger;
+        _openAiCredentialSetup = openAiCredentialSetup ?? NullOpenAiCredentialSetupService.Instance;
+        _tempRoot = codexOptions is null
+            ? Path.Combine(Path.GetTempPath(), "codex-telegram")
+            : CodexTelegramDataRoot.GetTempRoot(codexOptions.Value);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -60,10 +71,11 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             return;
         }
 
+        string token = _options.Token.Trim();
         TelegramBotClient client;
         try
         {
-            client = new TelegramBotClient(_options.Token.Trim());
+            client = new TelegramBotClient(token);
         }
         catch (ArgumentException exception)
         {
@@ -73,12 +85,54 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
         }
 
         int pollingTimeoutSeconds = Math.Clamp(_options.PollingTimeoutSeconds, 1, 120);
+
+        IDisposable receiverLease;
+        try
+        {
+            receiverLease = TelegramUpdateReceiverLock.Acquire(token);
+        }
+        catch (InvalidOperationException exception)
+        {
+            _logger.LogError(exception, "Telegram polling could not start because another local receiver is already active for this bot token.");
+            return;
+        }
+
+        using (receiverLease)
+        {
+            await PollUpdatesAsync(client, token, pollingTimeoutSeconds, stoppingToken).ConfigureAwait(false);
+        }
+
+        _logger.LogInformation("Telegram bot long polling stopped.");
+    }
+
+    private async Task PollUpdatesAsync(
+        TelegramBotClient client,
+        string token,
+        int pollingTimeoutSeconds,
+        CancellationToken stoppingToken)
+    {
         int? offset = null;
 
         _logger.LogInformation(
             "Telegram bot long polling started with timeout {PollingTimeoutSeconds}s and {AllowedUserCount} allowed users.",
             pollingTimeoutSeconds,
             _options.AllowedUserIds.Length);
+
+        foreach (Update bufferedUpdate in TelegramSetupUpdateBuffer.Drain(token))
+        {
+            try
+            {
+                await HandleUpdateAsync(new TelegramUpdateFileClient(client), bufferedUpdate, _sender, stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                _logger.LogError(exception, "Buffered Telegram setup update {UpdateId} failed.", bufferedUpdate.Id);
+            }
+        }
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -129,10 +183,33 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             }
         }
 
-        _logger.LogInformation("Telegram bot long polling stopped.");
     }
 
     internal async Task HandleUpdateAsync(
+        ITelegramUpdateFileClient client,
+        Update update,
+        ITelegramBotMessageSender sender,
+        CancellationToken cancellationToken)
+    {
+        if (!await _stateStore.TryBeginUpdateAsync(update.Id, cancellationToken).ConfigureAwait(false))
+        {
+            _logger.LogDebug("Ignoring replayed or concurrently processing Telegram update {UpdateId}.", update.Id);
+            return;
+        }
+
+        try
+        {
+            await HandleUpdateCoreAsync(client, update, sender, cancellationToken).ConfigureAwait(false);
+            await _stateStore.CompleteUpdateAsync(update.Id, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await _stateStore.AbandonUpdateAsync(update.Id, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task HandleUpdateCoreAsync(
         ITelegramUpdateFileClient client,
         Update update,
         ITelegramBotMessageSender sender,
@@ -213,6 +290,21 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             }
 
             string? text = message.Text ?? message.Caption;
+            if (text is not null
+                && await _openAiCredentialSetup.TryHandlePendingMessageAsync(
+                    GetSenderId(message),
+                    message.Chat.Id,
+                    message.Chat.Type.ToString(),
+                    message.MessageId,
+                    text,
+                    sender,
+                    cancellationToken).ConfigureAwait(false))
+            {
+                // Sensitive setup messages are deleted and handled before tracing, attachment
+                // persistence, reply-context capture, or normal Codex routing.
+                return;
+            }
+
             IReadOnlyList<TelegramAttachmentDescriptor>? attachments = null;
             AttachmentHandlingDecision attachmentDecision = await ResolveAttachmentHandlingAsync(message, sender, cancellationToken).ConfigureAwait(false);
             if (attachmentDecision is AttachmentHandlingDecision.Reject)
@@ -283,7 +375,9 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
                 SourceMessageId: message.MessageId,
                 ReplyContext: replyContext,
                 ReplyContextWasOperationalBotCard: replyContextWasOperationalBotCard,
-                TraceId: traceId);
+                TraceId: traceId,
+                UpdateId: update.Id,
+                CommandId: BuildCommandId(update.Id));
 
             if (attachments is { Count: > 0 })
             {
@@ -319,9 +413,22 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             callback.Data,
             callback.Message.MessageThreadId,
             callback.Message.MessageId,
-            callbackTraceId);
+            callbackTraceId,
+            update.Id,
+            BuildCommandId(update.Id));
 
         await _handler.HandleCallbackAsync(inboundCallback, sender, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static string BuildCommandId(long updateId)
+    {
+        if (updateId <= 0)
+        {
+            return $"command:telegram:{Guid.NewGuid():N}";
+        }
+
+        byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes($"telegram-update:{updateId}"));
+        return $"command:telegram:{Convert.ToHexString(digest[..16]).ToLowerInvariant()}";
     }
 
     private bool TryStageMediaGroup(
@@ -973,7 +1080,7 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             request.IsImage);
     }
 
-    private static string CreateTemporaryAudioPath(string? telegramFilePath)
+    private string CreateTemporaryAudioPath(string? telegramFilePath)
     {
         string extension = string.IsNullOrWhiteSpace(telegramFilePath)
             ? ".ogg"
@@ -984,12 +1091,12 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             extension = ".ogg";
         }
 
-        string directory = Path.Combine(Path.GetTempPath(), "codex-telegram", "telegram-audio");
+        string directory = Path.Combine(_tempRoot, "telegram-audio");
         Directory.CreateDirectory(directory);
         return Path.Combine(directory, $"{Guid.NewGuid():n}{extension}");
     }
 
-    private static string CreateTemporaryAttachmentPath(string? telegramFilePath, string? fileName, string? contentType)
+    private string CreateTemporaryAttachmentPath(string? telegramFilePath, string? fileName, string? contentType)
     {
         string extension = Path.GetExtension(fileName ?? string.Empty);
         if (string.IsNullOrWhiteSpace(extension))
@@ -1007,7 +1114,7 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             extension = ".bin";
         }
 
-        string directory = Path.Combine(Path.GetTempPath(), "codex-telegram", "telegram-attachments");
+        string directory = Path.Combine(_tempRoot, "telegram-attachments");
         Directory.CreateDirectory(directory);
         return Path.Combine(directory, $"{Guid.NewGuid():n}{extension}");
     }
