@@ -27,7 +27,7 @@ internal sealed class TelegramInputBundleCardRenderer : ITelegramInputBundleCard
     {
         ArgumentNullException.ThrowIfNull(bundle);
         ArgumentNullException.ThrowIfNull(context);
-        TelegramInputBundleCardBehavior behavior = TelegramInputBundleCardBehavior.Resolve(bundle, context);
+        TelegramInputBundleCardBehavior behavior = TelegramInputBundleCardBehavior.Resolve(bundle, context, _options.Value.AutoDispatchAfterSeconds > 0);
         return new TelegramInputBundleCard(BuildText(bundle, behavior), BuildButtons(bundle, behavior));
     }
 
@@ -41,22 +41,19 @@ internal sealed class TelegramInputBundleCardRenderer : ITelegramInputBundleCard
             return builder.ToString().TrimEnd();
         }
 
-        builder.AppendLine(bundle.HasContent ? "Input ready" : "Add input");
-        if (!string.IsNullOrWhiteSpace(bundle.SessionId))
+        builder.AppendLine(string.IsNullOrWhiteSpace(bundle.SessionName)
+            ? behavior.StatusText : $"{behavior.StatusText} · {bundle.SessionName}");
+        int seconds = _options.Value.AutoDispatchAfterSeconds;
+        if (bundle.HasContent)
         {
-            builder.AppendLine(CultureInfo.InvariantCulture, $"Session: {bundle.SessionName} ({ShortId(bundle.SessionId)})");
+            string action = behavior.QueueWhenBusy ? "Queues next" : "Sends";
+            builder.AppendLine(bundle.IsHeld || seconds <= 0
+                ? "On hold. Nothing will be sent automatically."
+                : $"{action} after {seconds}s of inactivity.");
         }
-
-        builder.AppendLine(CultureInfo.InvariantCulture, $"Action: {behavior.PrimaryActionText}");
-        int autoDispatchAfterSeconds = _options.Value.AutoDispatchAfterSeconds;
-        if (bundle.Status is TelegramInputBundleStatus.Capturing && bundle.HasContent && autoDispatchAfterSeconds > 0)
+        else
         {
-            builder.AppendLine(CultureInfo.InvariantCulture, $"Auto: {behavior.AutoDispatchActionText} after {autoDispatchAfterSeconds.ToString(CultureInfo.InvariantCulture)}s idle");
-        }
-
-        if (bundle.TextParts.Count > 0)
-        {
-            builder.AppendLine(CultureInfo.InvariantCulture, $"Text: {FormatCount(bundle.TextParts.Count, "part")}, {bundle.CombinedText.Length.ToString(CultureInfo.InvariantCulture)} chars");
+            builder.AppendLine("Send text, a voice note or a file to add it here.");
         }
 
         if (bundle.Attachments.Count > 0)
@@ -68,7 +65,6 @@ internal sealed class TelegramInputBundleCardRenderer : ITelegramInputBundleCard
         if (!string.IsNullOrWhiteSpace(combinedText))
         {
             builder.AppendLine();
-            builder.AppendLine("Preview:");
             builder.AppendLine(TrimPreview(combinedText, GetPreviewCharacters()));
         }
 
@@ -112,9 +108,6 @@ internal sealed class TelegramInputBundleCardRenderer : ITelegramInputBundleCard
 
         return string.Concat(value.AsSpan(0, maxLength).TrimEnd(), "...");
     }
-
-    private static string ShortId(string value)
-        => value.Length <= 8 ? value : value[..8];
 
     private static string FormatCount(int count, string singular)
         => count == 1

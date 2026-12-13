@@ -567,7 +567,9 @@ For a complete parameter-by-parameter reference, see [command-reference.md](comm
 
 | Command | What it does | When to use it |
 | --- | --- | --- |
-| `/help` | Shows the supported commands and basic usage. | Start here if you forget the syntax. |
+| `/start` or `/home` | Shows your current destination. | Check where the next message will go. |
+| `/help` | Shows common actions. | Use `/help all` for the full command list. |
+| `/drafts` | Lists drafts saved for you in this chat or topic. | Return to the original session and choose Review to continue composing. |
 | `/whoami` | Shows your Telegram user ID, chat ID, and topic thread ID. | Use this during bootstrap and debugging. |
 | `/version` | Shows the running app version. | Use when Telegram behavior does not match the docs or release notes. |
 | `/projects` | Lists configured project directories. | Use before selecting or adding a project. |
@@ -586,7 +588,7 @@ For a complete parameter-by-parameter reference, see [command-reference.md](comm
 | `/use <sessionId>` | Selects an existing session. | Use to continue a previous thread. |
 | `/send <text>` | Sends text to the active session. | Use when plain text is not automatically routed. |
 | `/steer <text>` | Adds steering text to the active turn. | Use when you want to guide a live session. |
-| `/queue` | Shows queued prompts with Send now, Edit, and Delete buttons. | Use when you want to inspect or change prompts waiting behind an active turn. |
+| `/queue` | Shows queued prompts with Edit and Remove buttons. | Choose Apply now to add a prompt to its original task when available. |
 | `/model [model] [thinking <effort>]` | Shows or changes the selected session model. | Use when you need to switch the active model. |
 | `/thinking <minimal|low|medium|high|xhigh>` | Changes the reasoning effort for the selected session. | Use when you want more or less reasoning budget. |
 | `/goal [objective|clear|pause|resume|complete]` | Shows or changes the selected session goal. | Use when you want Codex to track an explicit objective for the thread. |

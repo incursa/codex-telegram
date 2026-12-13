@@ -38,6 +38,7 @@ internal static class TelegramCommandCatalog
         Definition("use", "Select an existing session"),
         Definition("send", "Send text to the active session"),
         Definition("steer", "Steer the active turn"),
+        Definition("drafts", "Review saved drafts in this chat"),
         Definition("queue", "View, edit, send, or delete queued prompts"),
         Definition("status", "Show session status and compact usage"),
         Definition("stop", "Stop the active or selected session"),

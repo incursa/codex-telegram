@@ -311,7 +311,7 @@ Expected content:
 
 1. Queued prompts submitted by you for the current conversation.
 2. FIFO order, short queue IDs, session names, age, prompt preview, and attachment count.
-3. `Send now`, `Edit`, and `Delete` buttons per queued item.
+3. **Edit** and **Remove** for each item. **Apply now** appears while its original task can accept the prompt. Reply directly to the edit request to change the queued text.
 4. Edit instructions that point to `/queue edit <id> <new text>`.
 5. `/queue all` when you need to inspect your queued prompts across conversations.
 

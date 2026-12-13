@@ -28,7 +28,7 @@ Use [README.md](../README.md) for first setup and [usage.md](usage.md) for day-t
 
 `CodexTelegram:Mode=GeneralPurpose` keeps the project catalog and `/projects`/`/project` selectors. `CodexTelegram:Mode=Repository` binds new sessions to `CodexTelegram:RepositoryRoot`, identifies the bot with `RepositoryDisplayLabel`, and removes project switching from the common menu. In repository mode use `/home` to see the bound repository and `/repo` for a concise branch, working-tree, and guidance-file summary.
 
-The compact Telegram picker intentionally omits advanced controls; all supported slash commands remain available through `/help`. After changing mode, use the interactive menu's Telegram repair action to reapply the mode-aware picker explicitly.
+Use `/help all` for commands outside the compact Telegram picker. After changing mode, use the interactive menu's Telegram repair action to reapply the mode-aware picker explicitly.
 
 ## Quick Workflow
 
@@ -48,24 +48,17 @@ Use a Unix path on Linux/macOS:
 
 ## Commands
 
-### `/help`
+### `/help` and `/help all`
 
-Shows the built-in command summary and navigation buttons.
+`/help` shows common actions. Tap **All commands** or send `/help all` for the full command list.
 
-Syntax:
+### `/start` and `/home`
 
-```text
-/help
-```
+Shows the selected session and project or helps you choose a project. A repository bot stays in its configured repository. Sending ordinary text from a private chat with no selected session creates the appropriate session automatically.
 
-Expected behavior:
+### `/drafts`
 
-1. Replies with the supported command list.
-2. Adds navigation buttons for `Sessions`, `Projects`, and `Help` in general-purpose mode, or `Sessions`, `Repository`, and `Help` in repository mode.
-
-### `/home`
-
-Shows the mode, safe repository/project label, active conversation/session, and the next useful action. Sending ordinary text from a private chat with no selected session creates the appropriate session automatically.
+Lists your drafts for this chat or forum topic. Switching sessions saves an open draft and stops its timer. Select its original session with `/sessions` or `/use`, then tap **Review** in a fresh `/drafts` list. Finish any other open draft first. Reviewing keeps the draft on hold. The configured expiration still applies.
 
 ### `/repo`
 
@@ -416,10 +409,10 @@ Expected behavior:
 1. Uses the selected session when one exists.
 2. Creates a project-based default session if no session is selected.
 3. Sends attachments with the prompt when attachments are present.
-4. With the default `TelegramInput:DefaultCaptureMode` of `BundleAlways`, creates or updates an editable input bundle before starting Codex.
-5. If an operator chooses `ImmediateText`, very long plain-text messages still open an input bundle before a turn starts, which keeps Telegram-split prompts together.
-6. While capturing, the input bundle card keeps the session, selected action, auto-dispatch timing, text and attachment counts, a short preview, and the current useful actions, such as Send now, Queue next, Steer current turn, Add more, Clear, and Cancel. When dispatch starts, it changes to `Bundle submitted` and removes its buttons; completion changes it to a terminal status without repeating the prompt.
-7. If `TelegramInput:AutoDispatchAfterSeconds` is greater than 0, an open bundle is automatically sent or queued after that many idle seconds with no new captured input.
+4. In the default `Chat` mode, short text sends immediately when idle and queues immediately when busy. Voice transcripts, files, images and long pastes open a draft. Further input joins an open draft.
+5. `BundleAlways` captures every ordinary message. `BundleWhenActiveOrMedia` captures busy input and media. `ImmediateText` bypasses capture except for long pastes and open drafts.
+6. A draft shows its session, timer and preview. Use **Hold**, **Restart timer**, **Discard**, **Send now** or **Queue next**. **Apply now** and **Apply text only** are available when the running task accepts that input.
+7. `TelegramInput:AutoDispatchAfterSeconds` defaults to 25. Set it to 0 to disable the timer. Held and saved drafts never send automatically.
 8. Telegram albums/media groups are debounced by `TelegramInput:MediaGroupDebounceMilliseconds` and forwarded as one inbound bundle candidate with all collected media.
 9. Slash commands remain available as fallbacks.
 
@@ -489,7 +482,7 @@ Expected behavior:
 
 1. Lists queued prompts in FIFO order for the current private chat, group root, or forum topic.
 2. Shows the target session, queued age, short queue item ID, prompt preview, and attachment count.
-3. Adds `Send now`, `Edit`, and `Delete` buttons for each listed item.
+3. Offers **Edit** and **Remove**. **Apply now** is available only while the original task can accept the prompt.
 4. Keeps the list conversation-scoped by default so queued text from other chats or topics is not shown accidentally.
 
 ### `/queue all`
@@ -506,7 +499,7 @@ Expected behavior:
 
 1. Lists queued prompts submitted by your Telegram user ID across conversations.
 2. Adds the conversation label for each queued item.
-3. Uses the same `Send now`, `Edit`, and `Delete` buttons.
+3. Offers the same controls as `/queue`.
 
 ### `/queue edit <id> <new text>`
 

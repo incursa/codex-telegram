@@ -573,9 +573,9 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         SentTelegramMessage card = Assert.Single(harness.Sender.Sent);
-        Assert.Contains("Input ready", card.Text);
+        Assert.Contains("Draft", card.Text);
         Assert.Contains("voice transcript note", card.Text);
-        string steerCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Steer current turn").CallbackData;
+        string steerCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Apply now").CallbackData;
         string imagePath = Path.Combine(harness.Temp.Path, "screen.png");
         await File.WriteAllBytesAsync(imagePath, [1, 2, 3]);
 
@@ -597,7 +597,7 @@ public sealed class TelegramCommandHandlerTests
         Assert.Contains("extra screenshot context", edited.Text);
         Assert.Contains("Attachments: 1", edited.Text);
         Assert.Empty(harness.SessionManager.SendRequests);
-        steerCallback = Assert.Single(edited.Buttons!.SelectMany(row => row), button => button.Text == "Steer current turn").CallbackData;
+        steerCallback = Assert.Single(edited.Buttons!.SelectMany(row => row), button => button.Text == "Apply now").CallbackData;
 
         await harness.Handler.HandleCallbackAsync(
             new TelegramInboundCallback("bundle-steer", 1234, conversation.ChatId, "private", steerCallback, SourceMessageId: edited.MessageId),
@@ -615,7 +615,232 @@ public sealed class TelegramCommandHandlerTests
     }
 
     [Fact]
-    public async Task HandleMessageAsync_DefaultCaptureModeCapturesShortPlainTextBeforeStartingTurn()
+    public async Task StartShowsTheDestinationAndOneSetOfControls()
+    {
+        using var harness = CommandHandlerHarness.Create();
+        var token = CancellationToken.None;
+        harness.SessionManager.Sessions.Add(CreateSession("thread-1", "Checkout", harness.Temp.CreateDirectory("shop")));
+        await harness.StateStore.SetActiveSessionIdAsync(new TelegramConversationScope(5555, null), "thread-1", token);
+
+        await harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", "/start"), harness.Sender, token);
+
+        var home = Assert.Single(harness.Sender.Sent);
+        Assert.Contains("Checkout · shop", home.Text);
+        Assert.Equal(["Status", "Sessions", "Projects", "Help"], FlattenButtonLabels(home));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ChatQueuesImmediatelyAndOnlyAppliesToTheOriginalTurn(bool stillRunning)
+    {
+        using var harness = CommandHandlerHarness.Create(inputOptionsOverride: new TelegramInputOptions());
+        TelegramConversationScope scope = new(5555, null);
+        var token = CancellationToken.None;
+        harness.SessionManager.Sessions.Add(CreateSession("thread-1", "Checkout", harness.Temp.Path));
+        await harness.StateStore.SetActiveSessionIdAsync(scope, "thread-1", token);
+        harness.TurnCoordinator.ActiveThreadIds.Add("thread-1");
+        await harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", "Check tax"), harness.Sender, token);
+
+        var receipt = Assert.Single(harness.Sender.Sent);
+        Assert.Equal(["Apply now", "Edit", "Remove"], FlattenButtonLabels(receipt));
+        Assert.Empty(await harness.InputBundleStore.ListAsync(scope, token));
+        var queued = Assert.Single(await harness.StateStore.ListQueuedPromptsAsync(1234, scope, token));
+        Assert.Equal("turn-1", queued.ApplyToTurnId);
+        if (!stillRunning)
+        {
+            harness.TurnCoordinator.ActiveThreadIds.Clear();
+        }
+
+        await harness.Handler.HandleCallbackAsync(new TelegramInboundCallback("apply", 1234, 5555, "private",
+            receipt.Buttons![0][0].CallbackData, SourceMessageId: 1), harness.Sender, token);
+        var remaining = await harness.StateStore.ListQueuedPromptsAsync(1234, scope, token);
+        if (stillRunning)
+        {
+            Assert.Empty(remaining);
+            Assert.Equal(("thread-1", "turn-1"), Assert.Single(harness.TurnCoordinator.Applied));
+        }
+        else
+        {
+            Assert.Equal(queued.Id, Assert.Single(remaining).Id);
+            Assert.Empty(harness.TurnCoordinator.Applied);
+            Assert.Empty(harness.SessionManager.SteerRequests);
+        }
+    }
+
+    [Fact]
+    public async Task ChatQueueEditReplyChangesOnlyTheBoundPromptOnce()
+    {
+        using var harness = CommandHandlerHarness.Create(inputOptionsOverride: new TelegramInputOptions());
+        TelegramConversationScope scope = new(5555, null);
+        var token = CancellationToken.None;
+        harness.SessionManager.Sessions.Add(CreateSession("thread-1", "Checkout", harness.Temp.Path, CodexSessionStatus.Running));
+        await harness.StateStore.SetActiveSessionIdAsync(scope, "thread-1", token);
+        await harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", "Check tax"), harness.Sender, token);
+        var receipt = Assert.Single(harness.Sender.Sent);
+        Assert.Equal(["Edit", "Remove"], FlattenButtonLabels(receipt));
+        await harness.Handler.HandleCallbackAsync(new TelegramInboundCallback("edit", 1234, 5555, "private",
+            receipt.Buttons![0][0].CallbackData, SourceMessageId: 1), harness.Sender, token);
+        TelegramReplyContext reply = new(2, TelegramMessageAuthor.Bot, harness.Sender.Sent.Last().Text, []);
+        await harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", "Check shipping", ReplyContext: reply), harness.Sender, token);
+        await harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", "Duplicate", ReplyContext: reply), harness.Sender, token);
+
+        var queued = Assert.Single(await harness.StateStore.ListQueuedPromptsAsync(1234, scope, token));
+        Assert.Equal("Check shipping", queued.Text);
+        Assert.Null(queued.EditReplyMessageId);
+        Assert.Empty(harness.SessionManager.SendRequests);
+    }
+
+    [Fact]
+    public async Task VoiceCannotMoveToAnotherSessionDuringTranscription()
+    {
+        using var harness = CommandHandlerHarness.Create(inputOptionsOverride: new TelegramInputOptions());
+        TelegramConversationScope scope = new(5555, null);
+        var token = CancellationToken.None;
+        harness.SessionManager.Sessions.Add(CreateSession("thread-1", "Checkout", harness.Temp.Path));
+        await harness.StateStore.SetActiveSessionIdAsync(scope, "thread-1", token);
+        harness.AudioTranscription.Pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task pending = harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", null,
+            AudioFilePath: "voice.ogg"), harness.Sender, token);
+        await WaitUntilAsync(() => harness.Sender.Sent.Count == 1);
+        await harness.StateStore.SetActiveSessionIdAsync(scope, "thread-2", token);
+        harness.AudioTranscription.Pending.SetResult("Check tax");
+        await pending;
+
+        Assert.True(HasSentOrEditedText(harness, "Session changed during transcription"));
+        Assert.Empty(await harness.InputBundleStore.ListAsync(scope, token));
+        Assert.Empty(harness.SessionManager.SendRequests);
+    }
+
+    [Fact]
+    public async Task VoiceAnswerReusesTheTranscriptionCardAndRequiresConfirmationOnce()
+    {
+        using var harness = CommandHandlerHarness.Create(inputOptionsOverride: new TelegramInputOptions());
+        TelegramConversationScope scope = new(5555, null);
+        var token = CancellationToken.None;
+        harness.SessionManager.Sessions.Add(CreateSession("thread-1", "Checkout", harness.Temp.Path));
+        await harness.StateStore.SetActiveSessionIdAsync(scope, "thread-1", token);
+        harness.AudioTranscription.Transcript = "Use staging";
+        harness.PlanInput.Pending = new("thread-1");
+        await harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", null,
+            AudioFilePath: "voice.ogg"), harness.Sender, token);
+        Assert.Single(harness.Sender.Sent);
+        var preview = harness.Sender.Edited.Last();
+        Assert.Contains("Use staging", preview.Text);
+        Assert.Empty(harness.PlanInput.Answers);
+        var callback = new TelegramInboundCallback("answer", 1234, 5555, "private",
+            preview.Buttons![0][0].CallbackData, SourceMessageId: preview.MessageId);
+        await harness.Handler.HandleCallbackAsync(callback, harness.Sender, token);
+        await harness.Handler.HandleCallbackAsync(callback, harness.Sender, token);
+        Assert.Equal("Use staging", Assert.Single(harness.PlanInput.Answers));
+        Assert.Empty(await harness.InputBundleStore.ListAsync(scope, token));
+        Assert.Empty(harness.SessionManager.SendRequests);
+    }
+
+    [Fact]
+    public async Task PlanReplyWithOpenDraftWaitsForADestination()
+    {
+        using var harness = CommandHandlerHarness.Create(inputOptionsOverride: new TelegramInputOptions
+        {
+            DefaultCaptureMode = TelegramInputCaptureMode.BundleAlways,
+        });
+        TelegramConversationScope scope = new(5555, null);
+        var token = CancellationToken.None;
+        harness.SessionManager.Sessions.Add(CreateSession("thread-1", "Checkout", harness.Temp.Path));
+        await harness.StateStore.SetActiveSessionIdAsync(scope, "thread-1", token);
+        await harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", "Check tax"), harness.Sender, token);
+        harness.PlanInput.Pending = new("thread-1");
+        await harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", "and shipping"), harness.Sender, token);
+        var choice = harness.Sender.Sent.Last();
+        Assert.Equal(["Answer question", "Add to draft", "Discard"], FlattenButtonLabels(choice));
+        Assert.Equal("Check tax", Assert.Single(await harness.InputBundleStore.ListAsync(scope, token)).CombinedText);
+        await harness.Handler.HandleCallbackAsync(new TelegramInboundCallback("draft", 1234, 5555, "private",
+            choice.Buttons![0][1].CallbackData, SourceMessageId: 2), harness.Sender, token);
+
+        var draft = Assert.Single(await harness.InputBundleStore.ListAsync(scope, token));
+        Assert.True(draft.IsHeld);
+        Assert.Contains("and shipping", draft.CombinedText);
+        Assert.Empty(harness.PlanInput.Answers);
+        Assert.Empty(harness.SessionManager.SendRequests);
+    }
+
+    [Fact]
+    public async Task HandleMessageAsync_SwitchingSessionsKeepsEachPromptWithItsIntendedSession()
+    {
+        using CommandHandlerHarness harness = CommandHandlerHarness.Create(
+            inputOptionsOverride: new TelegramInputOptions
+            {
+                DefaultCaptureMode = TelegramInputCaptureMode.BundleAlways,
+                AutoDispatchAfterSeconds = 25,
+            });
+        TelegramConversationScope conversation = new(5555, null);
+        CancellationToken token = CancellationToken.None;
+        harness.SessionManager.Sessions.Add(CreateSession("thread-1", "Checkout", harness.Temp.CreateDirectory("checkout")));
+        harness.SessionManager.Sessions.Add(CreateSession("thread-2", "Search", harness.Temp.CreateDirectory("search")));
+        await harness.StateStore.SetActiveSessionIdAsync(conversation, "thread-1", token);
+
+        const string first = "Why did checkout fail?";
+        const string second = "Check result ranking.";
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", first, SourceMessageId: 50),
+            harness.Sender,
+            token);
+        TelegramInputBundle original = Assert.Single(await harness.InputBundleStore.ListAsync(conversation, token));
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", "/use thread-2", SourceMessageId: 51),
+            harness.Sender,
+            token);
+        Assert.Equal("thread-2", await harness.StateStore.GetActiveSessionIdAsync(conversation, token));
+        await harness.Handler.HandleMessageAsync(
+            new TelegramInboundMessage(1234, conversation.ChatId, "private", second, SourceMessageId: 52),
+            harness.Sender,
+            token);
+
+        TelegramInputBundle draft = Assert.Single(
+            await harness.InputBundleStore.ListAsync(conversation, token),
+            bundle => bundle.Status == TelegramInputBundleStatus.Capturing && bundle.HasContent);
+        await MarkBundleIdleAsync(harness, draft, secondsAgo: 30);
+        Assert.True(await harness.Handler.ProcessDueInputBundleAsync(harness.Sender, token));
+
+        Assert.Equal("thread-2", Assert.Single(harness.SessionManager.SendSessionIds));
+        Assert.Equal(second, Assert.Single(harness.SessionManager.SendRequests));
+        TelegramInputBundle saved = Assert.Single(
+            await harness.InputBundleStore.ListAsync(conversation, token),
+            bundle => bundle.Id == original.Id);
+        Assert.Equal("thread-1", saved.SessionId);
+        Assert.Equal(first, saved.CombinedText);
+        Assert.Equal(TelegramInputBundleStatus.Paused, saved.Status);
+        Assert.Empty(await harness.StateStore.ListQueuedPromptsAsync(1234, conversation, token));
+        await harness.Handler.HandleCallbackAsync(new TelegramInboundCallback("stale", 1234, 5555, "private",
+            TelegramInputBundleCardBehavior.CallbackData(original, "bsend"), SourceMessageId: original.StatusMessageId), harness.Sender, token);
+        Assert.Single(harness.SessionManager.SendRequests);
+
+        await harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", "/use thread-1"), harness.Sender, token);
+        await harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", "/drafts"), harness.Sender, token);
+        var picker = harness.Sender.Sent.Last();
+        Assert.Equal(["Review Checkout"], FlattenButtonLabels(picker));
+        await harness.Handler.HandleCallbackAsync(new TelegramInboundCallback("review", 1234, 5555, "private",
+            picker.Buttons![0][0].CallbackData, SourceMessageId: 77), harness.Sender, token);
+        var resumed = await harness.InputBundleStore.TryGetOpenBundleAsync(conversation, 1234, token);
+        Assert.NotNull(resumed);
+        Assert.True(resumed.IsHeld);
+        await MarkBundleIdleAsync(harness, resumed, secondsAgo: 30);
+        Assert.False(await harness.Handler.ProcessDueInputBundleAsync(harness.Sender, token));
+        var held = await harness.InputBundleStore.TryGetOpenBundleAsync(conversation, 1234, token);
+        Assert.NotNull(held);
+        await harness.Handler.HandleCallbackAsync(new TelegramInboundCallback("restart", 1234, 5555, "private",
+            TelegramInputBundleCardBehavior.CallbackData(held, "bhold"), SourceMessageId: held.StatusMessageId), harness.Sender, token);
+        var restarted = await harness.InputBundleStore.TryGetOpenBundleAsync(conversation, 1234, token);
+        Assert.NotNull(restarted);
+        Assert.False(restarted.IsHeld);
+        await MarkBundleIdleAsync(harness, restarted, secondsAgo: 30);
+        Assert.True(await harness.Handler.ProcessDueInputBundleAsync(harness.Sender, token));
+        Assert.Equal(["thread-2", "thread-1"], harness.SessionManager.SendSessionIds);
+        Assert.Equal([second, first], harness.SessionManager.SendRequests);
+    }
+
+    [Fact]
+    public async Task HandleMessageAsync_DefaultCaptureModeSendsShortPlainTextImmediately()
     {
         using CommandHandlerHarness harness = CommandHandlerHarness.Create(
             inputOptionsOverride: new TelegramInputOptions());
@@ -628,14 +853,9 @@ public sealed class TelegramCommandHandlerTests
             harness.Sender,
             CancellationToken.None);
 
-        SentTelegramMessage sent = Assert.Single(harness.Sender.Sent);
-        Assert.Contains("Input ready", sent.Text);
-        Assert.Contains("short prompt", sent.Text);
-        Assert.Empty(harness.SessionManager.SendRequests);
-
-        TelegramInputBundle bundle = Assert.Single(await harness.InputBundleStore.ListAsync(conversation, CancellationToken.None));
-        Assert.Equal(TelegramInputBundleStatus.Capturing, bundle.Status);
-        Assert.Equal("short prompt", bundle.CombinedText);
+        Assert.Empty(harness.Sender.Sent);
+        Assert.Equal("short prompt", Assert.Single(harness.SessionManager.SendRequests));
+        Assert.Empty(await harness.InputBundleStore.ListAsync(conversation, CancellationToken.None));
     }
 
     [Fact]
@@ -658,8 +878,8 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         SentTelegramMessage sent = Assert.Single(harness.Sender.Sent);
-        Assert.Contains("Input ready", sent.Text);
-        Assert.Contains("Text: 1 part", sent.Text);
+        Assert.Contains("Draft", sent.Text);
+        Assert.DoesNotContain("chars", sent.Text);
         Assert.Empty(harness.SessionManager.SendRequests);
 
         await harness.Handler.HandleMessageAsync(
@@ -668,7 +888,7 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         EditedTelegramMessage edited = Assert.Single(harness.Sender.Edited);
-        Assert.Contains("Text: 2 parts", edited.Text);
+        Assert.DoesNotContain("chars", edited.Text);
         Assert.Empty(harness.SessionManager.SendRequests);
 
         TelegramInputBundle bundle = Assert.Single(await harness.InputBundleStore.ListAsync(conversation, CancellationToken.None));
@@ -739,8 +959,9 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         SentTelegramMessage card = Assert.Single(harness.Sender.Sent);
-        string clearCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Clear").CallbackData;
+        Assert.Contains("Discard", FlattenButtonLabels(card));
         TelegramInputBundle bundleBefore = Assert.Single(await harness.InputBundleStore.ListAsync(conversation, CancellationToken.None));
+        string clearCallback = TelegramInputBundleCardBehavior.CallbackData(bundleBefore, "bclear"); // Legacy card.
         string durablePath = Assert.Single(bundleBefore.Attachments).FilePath;
         Assert.True(File.Exists(durablePath));
 
@@ -809,11 +1030,13 @@ public sealed class TelegramCommandHandlerTests
             harness.Sender,
             CancellationToken.None);
 
-        SentTelegramMessage card = Assert.Single(harness.Sender.Sent, sent => sent.Text.Contains("Input ready", StringComparison.Ordinal));
-        Assert.Contains("Input ready", card.Text);
+        Assert.Contains("Transcribing", Assert.Single(harness.Sender.Sent).Text);
+        EditedTelegramMessage card = Assert.Single(harness.Sender.Edited);
+        Assert.Equal(1, card.MessageId);
+        Assert.Contains("Draft", card.Text);
         Assert.Contains("transcribed bundle text", card.Text);
         Assert.Equal(
-            ["Send now", "Add more", "Clear", "Cancel"],
+            ["Send now", "Hold", "Discard"],
             card.Buttons!.SelectMany(row => row.Select(button => button.Text)).ToArray());
         Assert.Empty(harness.SessionManager.SendRequests);
     }
@@ -844,7 +1067,7 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         Assert.Contains(harness.Sender.Edited, edited =>
-            edited.Text == "Bundle submitted"
+            edited.Text == "Sending…"
             && edited.Buttons is not null
             && edited.Buttons.Count == 0);
         Assert.Contains(harness.Sender.Edited, edited =>
@@ -993,7 +1216,7 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         SentTelegramMessage card = Assert.Single(harness.Sender.Sent);
-        string steerCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Steer current turn").CallbackData;
+        string steerCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Apply now").CallbackData;
         harness.SessionManager.SteerExceptions.Enqueue(new InvalidOperationException("steer failed"));
 
         await harness.Handler.HandleCallbackAsync(
@@ -1006,7 +1229,7 @@ public sealed class TelegramCommandHandlerTests
         steerCallback = harness.Sender.Edited[^1]
             .Buttons!
             .SelectMany(row => row)
-            .Single(button => button.Text == "Steer current turn")
+            .Single(button => button.Text == "Apply now")
             .CallbackData;
 
         await harness.Handler.HandleCallbackAsync(
@@ -1041,7 +1264,7 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         SentTelegramMessage card = Assert.Single(harness.Sender.Sent);
-        string steerCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Steer current turn").CallbackData;
+        string steerCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Apply now").CallbackData;
         harness.SessionManager.PendingSteer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         await harness.Handler.HandleCallbackAsync(
@@ -1063,14 +1286,16 @@ public sealed class TelegramCommandHandlerTests
         Assert.Contains(harness.Sender.CallbackAnswers, answer => answer.Text == "Bundle is no longer active.");
 
         harness.SessionManager.PendingSteer.SetResult(true);
-        await WaitUntilAsync(() => HasSentOrEditedText(harness, "Steered Demo session with the input bundle."));
+        await WaitUntilAsync(() => HasSentOrEditedText(harness, "Added to the current task."));
 
         TelegramInputBundle completed = Assert.Single(await harness.InputBundleStore.ListAsync(conversation, CancellationToken.None));
         Assert.Equal(TelegramInputBundleStatus.Steered, completed.Status);
     }
 
-    [Fact]
-    public async Task HandleCallbackAsync_WhenSlowBundleSteerEventuallyFails_KeepsBundleOpenForRetry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HandleCallbackAsync_WhenSlowBundleSteerEventuallyFails_KeepsBundleInOriginalSession(bool switchSession)
     {
         using CommandHandlerHarness harness = CommandHandlerHarness.Create(
             inputOptionsOverride: new TelegramInputOptions
@@ -1089,7 +1314,7 @@ public sealed class TelegramCommandHandlerTests
             CancellationToken.None);
 
         SentTelegramMessage card = Assert.Single(harness.Sender.Sent);
-        string steerCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Steer current turn").CallbackData;
+        string steerCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Apply now").CallbackData;
         harness.SessionManager.PendingSteer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         await harness.Handler.HandleCallbackAsync(
@@ -1099,11 +1324,18 @@ public sealed class TelegramCommandHandlerTests
 
         Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("Steering the input bundle", StringComparison.Ordinal));
 
+        if (switchSession)
+        {
+            await harness.StateStore.SetActiveSessionIdAsync(conversation, "thread-2", CancellationToken.None);
+        }
+
         harness.SessionManager.PendingSteer.SetException(new InvalidOperationException("steer transport hung"));
         await WaitUntilAsync(() => HasSentOrEditedText(harness, "could not be steered"));
 
         TelegramInputBundle stillOpen = Assert.Single(await harness.InputBundleStore.ListAsync(conversation, CancellationToken.None));
-        Assert.Equal(TelegramInputBundleStatus.Capturing, stillOpen.Status);
+        Assert.Equal(switchSession ? TelegramInputBundleStatus.Paused : TelegramInputBundleStatus.Capturing, stillOpen.Status);
+        Assert.True(stillOpen.IsHeld);
+        Assert.Equal("thread-1", stillOpen.SessionId);
         Assert.Contains(harness.Sender.Edited, edited => edited.Text.Contains("steer transport hung", StringComparison.Ordinal));
     }
 
@@ -1139,9 +1371,9 @@ public sealed class TelegramCommandHandlerTests
 
         SentTelegramMessage card = Assert.Single(harness.Sender.Sent);
         Assert.Equal(
-            ["Queue next", "Text-only steer", "Add more", "Clear", "Cancel"],
+            ["Queue next", "Apply text only", "Hold", "Discard"],
             FlattenButtonLabels(card));
-        string steerTextCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Text-only steer").CallbackData;
+        string steerTextCallback = Assert.Single(card.Buttons!.SelectMany(row => row), button => button.Text == "Apply text only").CallbackData;
 
         await harness.Handler.HandleCallbackAsync(
             new TelegramInboundCallback("bundle-steer-text", 1234, conversation.ChatId, "private", steerTextCallback, SourceMessageId: 1),
@@ -1156,7 +1388,8 @@ public sealed class TelegramCommandHandlerTests
         TelegramInputBundle bundle = Assert.Single(await harness.InputBundleStore.ListAsync(conversation, CancellationToken.None));
         Assert.Equal(TelegramInputBundleStatus.Capturing, bundle.Status);
         Assert.NotEmpty(bundle.Attachments);
-        Assert.Contains(harness.Sender.Edited, edited => edited.Text.Contains("Attachment steering is not supported", StringComparison.Ordinal));
+        Assert.True(bundle.IsHeld);
+        Assert.Empty(bundle.TextParts);
     }
 
     [Fact]
@@ -1177,7 +1410,7 @@ public sealed class TelegramCommandHandlerTests
             harness.Sender,
             CancellationToken.None);
         SentTelegramMessage originalCard = Assert.Single(harness.Sender.Sent);
-        string staleSteerCallback = Assert.Single(originalCard.Buttons!.SelectMany(row => row), button => button.Text == "Steer current turn").CallbackData;
+        string staleSteerCallback = Assert.Single(originalCard.Buttons!.SelectMany(row => row), button => button.Text == "Apply now").CallbackData;
 
         await harness.Handler.HandleMessageAsync(
             new TelegramInboundMessage(1234, conversation.ChatId, "private", "second note", SourceMessageId: 41),
@@ -1342,6 +1575,12 @@ public sealed class TelegramCommandHandlerTests
         Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/projects", StringComparison.Ordinal));
         Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/sessions", StringComparison.Ordinal));
         Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/model", StringComparison.Ordinal));
+        SentTelegramMessage summary = Assert.Single(harness.Sender.Sent);
+        Assert.True(summary.Text.Split('\n').Length <= 6);
+        Assert.Equal(["Sessions", "Drafts", "All commands"], FlattenButtonLabels(summary));
+        harness.Sender.Sent.Clear();
+        await harness.Handler.HandleMessageAsync(new TelegramInboundMessage(1234, 5555, "private", "/help all"),
+            harness.Sender, CancellationToken.None);
         Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/version", StringComparison.Ordinal));
         Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/queue", StringComparison.Ordinal));
         Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/debug", StringComparison.Ordinal));
@@ -2563,7 +2802,7 @@ public sealed class TelegramCommandHandlerTests
         Assert.Contains("1. aaaaaaaa", sent.Text);
         Assert.Contains("first line second line", sent.Text);
         Assert.DoesNotContain("other topic", sent.Text);
-        Assert.Equal(["Send now", "Edit", "Delete", "Sessions", "Projects", "Help"], FlattenButtonLabels(sent));
+        Assert.Equal(["Edit", "Remove"], FlattenButtonLabels(sent));
     }
 
     [Fact]
@@ -2886,7 +3125,7 @@ public sealed class TelegramCommandHandlerTests
 
         Assert.Equal(["Opening menu.", "Opening menu.", "Opening menu."], harness.Sender.CallbackAnswers.Select(answer => answer.Text));
         Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("Demo session", StringComparison.Ordinal));
-        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("Commands:", StringComparison.Ordinal));
+        Assert.Contains(harness.Sender.Sent, sent => sent.Text.Contains("/help all", StringComparison.Ordinal));
         Assert.Equal("Unsupported navigation action.", harness.Sender.Sent[^1].Text);
     }
 
@@ -3328,6 +3567,8 @@ public sealed class TelegramCommandHandlerTests
 
         public TelegramCodexBotCommandHandler Handler { get; }
 
+        public required FakeTelegramPlanInputCoordinator PlanInput { get; init; }
+
         public static CommandHandlerHarness Create(
             TelegramBotOptions? botOptions = null,
             TelegramInputOptions? inputOptionsOverride = null,
@@ -3355,7 +3596,6 @@ public sealed class TelegramCommandHandlerTests
             FakeCodexSessionManager sessionManager = new();
             FakeCodexAccountUsageService accountUsage = new();
             FakeProjectCatalogStore projectCatalog = new();
-            TelegramBotStateStore stateStore = new(codexOptions);
             FakeOutboundTelegramQueue outboundQueue = new();
             TelegramTypingIndicatorRegistry typingIndicatorRegistry = new();
             TelegramTurnReactionRegistry turnReactionRegistry = new();
@@ -3370,6 +3610,7 @@ public sealed class TelegramCommandHandlerTests
                 DefaultCaptureMode = TelegramInputCaptureMode.ImmediateText,
             });
             TelegramInputBundleStore inputBundleStore = new(codexOptions, inputOptions, TimeProvider.System);
+            TelegramBotStateStore stateStore = new(codexOptions, inputBundleStore);
             TelegramInputBundleCardRenderer inputBundleCardRenderer = new(inputOptions);
             TelegramDebugTraceStore traceStore = new(
                 codexOptions,
@@ -3377,7 +3618,8 @@ public sealed class TelegramCommandHandlerTests
             CodexSessionEventLog eventLog = new(Microsoft.Extensions.Options.Options.Create(new TelegramOutputOptions()));
             CodexSupervisionLedger supervisionLedger = new(codexOptions, TimeProvider.System);
             TelegramAttachmentStore attachmentStore = new(codexOptions);
-            FakeTurnExecutionCoordinator turnCoordinator = new();
+            FakeTurnExecutionCoordinator turnCoordinator = new(sessionManager);
+            FakeTelegramPlanInputCoordinator planInput = new();
             TelegramCodexBotCommandHandler handler = new(
                 new TelegramCommandParser(),
                 new TelegramMessageChunker(),
@@ -3391,7 +3633,7 @@ public sealed class TelegramCommandHandlerTests
                 new TelegramThreadFollowRegistry(),
                 typingIndicatorRegistry,
                 turnReactionRegistry,
-                new FakeTelegramPlanInputCoordinator(),
+                planInput,
                 debugPreambleMode,
                 outputModeState,
                 topicService,
@@ -3416,7 +3658,7 @@ public sealed class TelegramCommandHandlerTests
                 recipeCatalog: recipeCatalog,
                 workerRegistry: workerRegistry);
 
-            return new CommandHandlerHarness(temp, sessionManager, accountUsage, projectCatalog, stateStore, outboundQueue, turnCoordinator, turnOutputRelay, inputBundleStore, typingIndicatorRegistry, turnReactionRegistry, debugPreambleMode, outputModeState, traceStore, eventLog, supervisionLedger, taskWorkspaceManager, browserPairingStore, recipeCatalog, workerRegistry, topicService, audioTranscription, sender, handler);
+            return new CommandHandlerHarness(temp, sessionManager, accountUsage, projectCatalog, stateStore, outboundQueue, turnCoordinator, turnOutputRelay, inputBundleStore, typingIndicatorRegistry, turnReactionRegistry, debugPreambleMode, outputModeState, traceStore, eventLog, supervisionLedger, taskWorkspaceManager, browserPairingStore, recipeCatalog, workerRegistry, topicService, audioTranscription, sender, handler) { PlanInput = planInput };
         }
 
 
@@ -3829,7 +4071,7 @@ public sealed class TelegramCommandHandlerTests
             => Task.FromResult(Projects.RemoveAll(project => string.Equals(project.WorkingDirectory, workingDirectory, StringComparison.OrdinalIgnoreCase)) > 0);
     }
 
-    private sealed class FakeTurnExecutionCoordinator : ICodexTurnExecutionCoordinator
+    private sealed class FakeTurnExecutionCoordinator(FakeCodexSessionManager manager) : ICodexTurnExecutionCoordinator
     {
         public HashSet<string> ActiveThreadIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -3856,8 +4098,13 @@ public sealed class TelegramCommandHandlerTests
 
         public bool TryClearActiveTurn(string threadId, string turnId) => false;
 
+        public List<(string ThreadId, string TurnId)> Applied { get; } = [];
+
         public Task SteerAsync(string threadId, string turnId, IReadOnlyList<CodexInputItem> input, CancellationToken cancellationToken)
-            => Task.CompletedTask;
+        {
+            Applied.Add((threadId, turnId));
+            return manager.SteerAsync(threadId, input, cancellationToken);
+        }
 
         public Task InterruptAsync(string threadId, string turnId, CancellationToken cancellationToken)
             => Task.CompletedTask;
@@ -3885,7 +4132,9 @@ public sealed class TelegramCommandHandlerTests
 
     private sealed class FakeTelegramPlanInputCoordinator : ITelegramPlanInputCoordinator
     {
-        public bool HandleNextPlainText { get; set; }
+        public TelegramPlanQuestion? Pending { get; set; }
+
+        public TelegramPlanQuestion? GetQuestion(TelegramConversationScope conversation) => Pending;
 
         public List<string> Answers { get; } = [];
 
@@ -3895,15 +4144,15 @@ public sealed class TelegramCommandHandlerTests
         public Task<bool> TryAnswerPendingAsync(
             TelegramConversationScope conversation,
             string text,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, TelegramPlanQuestion? expected = null)
         {
-            if (!HandleNextPlainText)
+            if (Pending is null || (expected is not null && expected != Pending))
             {
                 return Task.FromResult(false);
             }
 
             Answers.Add(text);
-            HandleNextPlainText = false;
+            Pending = null;
             return Task.FromResult(true);
         }
 

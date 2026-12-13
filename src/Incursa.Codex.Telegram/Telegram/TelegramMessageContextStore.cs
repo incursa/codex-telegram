@@ -230,6 +230,8 @@ internal static class TelegramReplyContextTextClassifier
             || normalized.StartsWith("Queued for next turn", StringComparison.OrdinalIgnoreCase)
             || normalized.StartsWith("Session status card", StringComparison.OrdinalIgnoreCase)
             || normalized.StartsWith("Input bundle", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("Draft · ", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("Saved draft · ", StringComparison.OrdinalIgnoreCase)
             || normalized.Contains("\nSession:", StringComparison.OrdinalIgnoreCase)
                 && normalized.Contains("\nMode:", StringComparison.OrdinalIgnoreCase)
                 && normalized.Contains("\nLatest:", StringComparison.OrdinalIgnoreCase)

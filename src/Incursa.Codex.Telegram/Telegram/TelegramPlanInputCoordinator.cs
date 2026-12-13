@@ -6,14 +6,28 @@ using Microsoft.Extensions.Logging;
 
 namespace Incursa.Codex.Telegram.Telegram;
 
+// A review belongs to one live question. Replacing or answering the question
+// drops all pending transcripts without persisting them as future prompts.
+internal sealed record TelegramPlanReply(string Token, string Text, string? DraftId, int? SourceId);
+
+internal sealed class TelegramPlanQuestion(string threadId)
+{
+    public string ThreadId { get; } = threadId;
+
+    public ConcurrentDictionary<(TelegramConversationScope Scope, long User), TelegramPlanReply> Reviews { get; } = new();
+}
+
 internal interface ITelegramPlanInputCoordinator
 {
     JsonObject? HandleApprovalRequest(string action, JsonObject? request);
 
+    TelegramPlanQuestion? GetQuestion(TelegramConversationScope conversation);
+
     Task<bool> TryAnswerPendingAsync(
         TelegramConversationScope conversation,
         string text,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        TelegramPlanQuestion? expected = null);
 
     Task<bool> TryAnswerCallbackAsync(
         string token,
@@ -98,12 +112,30 @@ internal sealed class TelegramPlanInputCoordinator : ITelegramPlanInputCoordinat
         }
     }
 
+    public TelegramPlanQuestion? GetQuestion(TelegramConversationScope conversation)
+    {
+        if (!_pendingByConversation.TryGetValue(conversation, out var pending))
+        {
+            return null;
+        }
+
+        if (IsExpired(pending))
+        {
+            Expire(pending);
+            return null;
+        }
+
+        return pending.Question;
+    }
+
     public async Task<bool> TryAnswerPendingAsync(
         TelegramConversationScope conversation,
         string text,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TelegramPlanQuestion? expected = null)
     {
-        if (!_pendingByConversation.TryGetValue(conversation, out PendingPlanInputRequest? pending))
+        if (!_pendingByConversation.TryGetValue(conversation, out PendingPlanInputRequest? pending)
+            || (expected is not null && !ReferenceEquals(pending.Question, expected)))
         {
             return false;
         }
@@ -662,6 +694,7 @@ internal sealed class TelegramPlanInputCoordinator : ITelegramPlanInputCoordinat
             IReadOnlyList<PlanInputQuestion> questions,
             DateTimeOffset expiresAt)
         {
+            Question = new TelegramPlanQuestion(threadId);
             ThreadId = threadId;
             TurnId = turnId;
             ItemId = itemId;
@@ -669,6 +702,8 @@ internal sealed class TelegramPlanInputCoordinator : ITelegramPlanInputCoordinat
             Questions = questions;
             ExpiresAt = expiresAt;
         }
+
+        public TelegramPlanQuestion Question { get; }
 
         public string ThreadId { get; }
 

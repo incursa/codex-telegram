@@ -6,7 +6,7 @@ namespace Incursa.Codex.Telegram.Options;
 public enum TelegramInputCaptureMode
 {
     /// <summary>
-    /// Keep simple idle text immediate, while bundling media and input received during active work.
+    /// Bypass draft capture except for large pastes and previously opened drafts.
     /// </summary>
     ImmediateText,
 
@@ -19,6 +19,11 @@ public enum TelegramInputCaptureMode
     /// Capture input while a turn/output is active, or when the input contains media.
     /// </summary>
     BundleWhenActiveOrMedia,
+
+    /// <summary>
+    /// Send or queue ordinary text immediately. Review media and long pastes as drafts.
+    /// </summary>
+    Chat,
 }
 
 /// <summary>
@@ -29,7 +34,7 @@ public sealed class TelegramInputOptions
     /// <summary>
     /// Gets or sets the default capture behavior for non-command Telegram input.
     /// </summary>
-    public TelegramInputCaptureMode DefaultCaptureMode { get; set; } = TelegramInputCaptureMode.BundleAlways;
+    public TelegramInputCaptureMode DefaultCaptureMode { get; set; } = TelegramInputCaptureMode.Chat;
 
     /// <summary>
     /// Gets or sets the number of minutes a draft bundle remains editable.

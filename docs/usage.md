@@ -201,33 +201,36 @@ Useful checks:
 1. `/status` shows the selected session and compact rate-limit state when available.
 2. `/outbound` shows pending Telegram output.
 3. `/tail` shows recent session output.
-4. `/queue` shows your queued prompts for the current conversation with Send now, Edit, and Delete buttons.
+4. `/queue` shows your pending prompts for this chat or forum topic.
 5. `/usage` shows five-hour and weekly Codex usage and reset times.
 6. `/version` confirms which app binary is answering in Telegram.
 7. `/stop` clears pending queued messages for the stopped session.
 
 Queue controls:
 
-1. Tap `Send now` to remove a queued prompt and steer the currently active turn with it. If no turn is active, the prompt stays queued.
-2. Tap `Edit` to get the exact `/queue edit <id> <new text>` command for replacing prompt text.
-3. Tap `Delete` to remove one queued prompt and clean up any temporary attachment files.
+1. Tap **Apply now** to add the prompt to the task that was running when you queued it. If that task ends before you tap, the prompt stays in the queue unless it has already been picked up.
+2. Tap **Edit** and reply directly to the edit request with replacement text. You can also use `/queue edit <id> <new text>`. Both keep any attachments.
+3. Tap **Remove** to delete a queued prompt and its temporary attachment files.
 4. Send `/queue all` to see your queued prompts across conversations.
 
-Queued prompts are editable until they are drained or sent now. Once a prompt has been steered into an active turn, the bot cannot edit or recall that steering message.
+You can edit a queued prompt until Codex picks it up. You cannot recall input after Codex accepts it.
 
 Queueing is per session and per Telegram conversation. A trusted group root and each forum topic can continue independently when they are bound to different sessions.
 
-## Attachments And Voice
+## Messages, drafts and voice
 
-Images and documents can be sent with a prompt. Voice notes are transcribed before they are sent to Codex; Codex receives the transcript, not raw Telegram audio. Each voice note starts one editable live card that pulses while transcription is running and settles when the request completes.
+Use `/start` or `/home` to check the destination. With the default `Chat` mode, short text goes to Codex immediately. If the session is busy or Telegram is still delivering its output, the message queues for the next turn.
 
-By default, the bot captures text, voice transcripts, images, and documents into an input bundle before starting Codex. Each new item resets the bundle's idle timer. The bundle automatically sends or queues after 25 seconds with no additional input, so a forgotten Send tap does not leave the transcript stranded. Use the buttons when you want to send, queue, steer, clear, or cancel earlier.
+Images, documents, voice notes and long pastes open a draft. Further messages join the open draft. A voice note first shows transcription progress. Only the transcript goes to Codex. If you switch sessions during transcription, resend the note in the intended session.
 
-The editable card keeps the useful preamble visible while you are composing: session, selected action, auto-dispatch timing, text and attachment counts, a short preview, and the available controls. When dispatch starts, the same live card changes to `Bundle submitted` and removes its buttons; completion changes it to a terminal status such as `Sent to Codex`, `Queued for next turn`, or `Bundle steered`, without repeating the prompt.
+- **Send now** sends the draft. **Queue next** waits for the session to finish. The default timer chooses between these after 25 seconds of inactivity.
+- **Hold** stops the timer while you keep composing. **Restart timer** starts a fresh countdown. **Discard** deletes the draft and its temporary files.
+- **Apply now** adds the draft to a running task when available. If attachment steering is disabled, **Apply text only** leaves the files in a held draft.
+- Switching sessions saves your draft with its original session and stops the timer. Switch back, send `/drafts` and choose **Review**. The draft stays on hold until you send it or restart the timer. Drafts expire after 30 minutes by default, including held and saved drafts.
 
-If the selected Codex thread has disappeared from the local rollout store before the bundle is dispatched, the bot clears that stale binding, starts a replacement session in the selected project, and retries the bundle once. This preserves the bundle while avoiding an unsafe repeated send to an uncertain external thread.
+When Plan mode asks a question, a plain text reply answers it directly. Confirm a voice answer after reviewing its transcript. If a draft is open, choose **Answer question**, **Add to draft** or **Discard**. The draft stays on hold while you decide.
 
-Very long plain-text messages still open an input bundle even if `TelegramInput:DefaultCaptureMode` is changed to `ImmediateText`, which keeps Telegram-split prompts together instead of sending the first chunk immediately.
+The Mini App keeps unsaved names and goals separately for each session while the page stays open. Global instructions are shared across sessions. Use **Discard edits** to restore the saved value.
 
 Voice requirements:
 

@@ -430,10 +430,16 @@ After a successful test, you should see the transcription in Telegram before the
 
 ## Day-To-Day Commands
 
+With the default `Chat` setting, a short message goes straight to the selected session. If Codex is busy, the bot queues it and offers **Edit** and **Remove**. **Apply now** lets you add it to the current task when available.
+
+A voice note, file, image or long paste opens a draft. Add more messages, tap **Hold** to stop the timer, or let it send or queue after 25 seconds of inactivity. Switching sessions saves the draft with its original session. Use `/drafts` to review it before it expires. To compose every prompt across multiple messages, set `TelegramInput:DefaultCaptureMode` to `BundleAlways`.
+
 | Command | Use |
 | --- | --- |
 | `/doctor` | Explain authorization, routing, active project/session, workspace roots, queue state, and next action. |
-| `/help` | Show the built-in command summary. |
+| `/start` or `/home` | See where the next message will go or choose a project. |
+| `/help` or `/help all` | See common actions or the full command list. |
+| `/drafts` | Review your open and saved drafts in this chat or topic. |
 | `/whoami` | Show Telegram user, chat, and topic IDs for setup and troubleshooting. |
 | `/version` | Show the running app version. |
 | `/trust` | Trust the current group or forum chat for allowlisted users. |
@@ -447,7 +453,7 @@ After a successful test, you should see the transcription in Telegram before the
 | `/use <sessionId>` | Resume an existing session. |
 | `/send <text>` | Explicitly send text when privacy mode or chat type prevents normal auto-routing. |
 | `/steer <text>` | Add guidance to a currently active turn. |
-| `/queue` | View queued prompts for the conversation, then edit, delete, or send one now. |
+| `/queue` | Edit or remove queued prompts, or apply one to its original task while it is running. |
 | `/model` | Show or change the active session model. |
 | `/thinking` | Show or change reasoning effort. |
 | `/goal` | Show or change the active session goal. |

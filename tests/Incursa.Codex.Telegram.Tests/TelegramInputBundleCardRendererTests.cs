@@ -39,26 +39,24 @@ public sealed class TelegramInputBundleCardRendererTests
                 ShouldQueueForLater: false,
                 AllowAttachmentSteering: true));
 
-        Assert.Contains("Input ready", card.Text);
-        Assert.Contains("Input ready", card.Text);
-        Assert.Contains("Action: Steer current turn", card.Text);
-        Assert.Contains("Auto: Queue next after 25s idle", card.Text);
-        Assert.Contains("Text: 1 part", card.Text);
+        Assert.Contains("Draft", card.Text);
+        Assert.DoesNotContain("Action:", card.Text);
+        Assert.Contains("Queues next after 25s of inactivity", card.Text);
+        Assert.DoesNotContain("chars", card.Text);
         Assert.Contains("Attachments: 1 file (image)", card.Text);
         Assert.DoesNotContain("Sources:", card.Text);
-        Assert.Contains("Preview:", card.Text);
+        Assert.DoesNotContain("Preview:", card.Text);
         Assert.Contains(string.Concat(new string('x', 80), "..."), card.Text);
         Assert.DoesNotContain("Trace:", card.Text);
 
         Assert.Equal(
-            ["Steer current turn", "Queue next", "Add more", "Clear", "Cancel"],
+            ["Queue next", "Apply now", "Hold", "Discard"],
             card.Buttons.SelectMany(row => row.Select(button => button.Text)).ToArray());
         Assert.Equal(
             [
-                TelegramInputBundleCardBehavior.CallbackData(bundle, "bsteer"),
                 TelegramInputBundleCardBehavior.CallbackData(bundle, "bqueue"),
-                TelegramInputBundleCardBehavior.CallbackData(bundle, "badd"),
-                TelegramInputBundleCardBehavior.CallbackData(bundle, "bclear"),
+                TelegramInputBundleCardBehavior.CallbackData(bundle, "bsteer"),
+                TelegramInputBundleCardBehavior.CallbackData(bundle, "bhold"),
                 TelegramInputBundleCardBehavior.CallbackData(bundle, "bcancel"),
             ],
             card.Buttons.SelectMany(row => row.Select(button => button.CallbackData)).ToArray());
@@ -91,22 +89,20 @@ public sealed class TelegramInputBundleCardRendererTests
                 ShouldQueueForLater: false,
                 AllowAttachmentSteering: true));
 
-        Assert.Contains("Input ready", card.Text);
-        Assert.Contains("Input ready", card.Text);
-        Assert.Contains("Action: Send now", card.Text);
-        Assert.Contains("Auto: Send now after 25s idle", card.Text);
-        Assert.Contains("Text: 1 part", card.Text);
-        Assert.Contains("Preview:", card.Text);
+        Assert.Contains("Draft", card.Text);
+        Assert.DoesNotContain("Action:", card.Text);
+        Assert.Contains("Sends after 25s of inactivity", card.Text);
+        Assert.DoesNotContain("chars", card.Text);
+        Assert.DoesNotContain("Preview:", card.Text);
         Assert.Contains("ready to send", card.Text);
         Assert.DoesNotContain("Trace:", card.Text);
         Assert.Equal(
-            ["Send now", "Add more", "Clear", "Cancel"],
+            ["Send now", "Hold", "Discard"],
             card.Buttons.SelectMany(row => row.Select(button => button.Text)).ToArray());
         Assert.Equal(
             [
                 TelegramInputBundleCardBehavior.CallbackData(bundle, "bsend"),
-                TelegramInputBundleCardBehavior.CallbackData(bundle, "badd"),
-                TelegramInputBundleCardBehavior.CallbackData(bundle, "bclear"),
+                TelegramInputBundleCardBehavior.CallbackData(bundle, "bhold"),
                 TelegramInputBundleCardBehavior.CallbackData(bundle, "bcancel"),
             ],
             card.Buttons.SelectMany(row => row.Select(button => button.CallbackData)).ToArray());
@@ -142,10 +138,10 @@ public sealed class TelegramInputBundleCardRendererTests
                 ShouldQueueForLater: false,
                 AllowAttachmentSteering: false));
 
-        Assert.Contains("Action: Queue next", card.Text);
-        Assert.Contains("Attachment steering is not supported", card.Text);
+        Assert.Contains("Queues next after 25s", card.Text);
+        Assert.Contains("Files can only be queued", card.Text);
         Assert.Equal(
-            ["Queue next", "Text-only steer", "Add more", "Clear", "Cancel"],
+            ["Queue next", "Apply text only", "Hold", "Discard"],
             card.Buttons.SelectMany(row => row.Select(button => button.Text)).ToArray());
     }
 
@@ -160,6 +156,7 @@ public sealed class TelegramInputBundleCardRendererTests
             Conversation = new TelegramConversationScope(1234, 55),
             Intent = TelegramInputBundleIntent.QueueNext,
             Status = TelegramInputBundleStatus.Capturing,
+            TextParts = [new("next", "text", 10, DateTimeOffset.UtcNow)],
             CreatedAt = DateTimeOffset.Parse("2026-05-23T10:00:00Z"),
             UpdatedAt = DateTimeOffset.Parse("2026-05-23T10:00:00Z"),
         };
@@ -171,9 +168,9 @@ public sealed class TelegramInputBundleCardRendererTests
                 ShouldQueueForLater: true,
                 AllowAttachmentSteering: true));
 
-        Assert.Contains("Action: Queue next", card.Text);
+        Assert.Contains("Queues next after 25s", card.Text);
         Assert.Equal(
-            ["Queue next", "Add more", "Clear", "Cancel"],
+            ["Queue next", "Hold", "Discard"],
             card.Buttons.SelectMany(row => row.Select(button => button.Text)).ToArray());
     }
 

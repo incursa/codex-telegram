@@ -608,7 +608,9 @@ public sealed class CodexGatewayTests
             return null;
         }
 
-        public Task<bool> TryAnswerPendingAsync(TelegramConversationScope conversation, string text, CancellationToken cancellationToken)
+        public TelegramPlanQuestion? GetQuestion(TelegramConversationScope conversation) => null;
+
+        public Task<bool> TryAnswerPendingAsync(TelegramConversationScope conversation, string text, CancellationToken cancellationToken, TelegramPlanQuestion? expected = null)
         {
             _ = conversation;
             _ = text;

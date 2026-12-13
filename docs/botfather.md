@@ -110,6 +110,7 @@ sessions - List active and managed sessions
 use - Select an existing session
 send - Send text to the active session
 steer - Steer the active turn
+drafts - Review saved drafts in this chat
 queue - View, edit, send, or delete queued prompts
 status - Show session status and compact usage
 stop - Stop the active or selected session

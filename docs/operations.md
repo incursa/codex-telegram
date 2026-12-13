@@ -152,6 +152,12 @@ Back up that folder before moving machines or changing the data root.
 
 Transient Telegram audio, downloaded attachments, and outbound media use an instance-specific temporary directory when `DataRoot` or `InstanceId` is configured. The legacy shared temporary location is retained only when neither selector is supplied.
 
+## Upgrading input behavior
+
+The default `TelegramInput:DefaultCaptureMode` is now `Chat`. Short text sends or queues immediately unless a draft is open. Explicit capture mode overrides still apply. Set `TelegramInput__DefaultCaptureMode=BundleAlways` before restarting to retain the previous behavior. See [messages and drafts](usage.md#messages-drafts-and-voice) for the controls.
+
+The instance data root contains `input-bundles.json` and persisted attachments. Keep them together across restarts. Held and paused drafts retain their normal expiration (`TelegramInput:BundleExpirationMinutes`, default 30). Setting `TelegramInput:AutoDispatchAfterSeconds` to 0 disables timed sends while keeping expiration enabled.
+
 ## Token Rotation
 
 1. Use BotFather to revoke or rotate the Telegram bot token.

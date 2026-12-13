@@ -18,6 +18,9 @@ internal interface ITelegramBotStateStore
 
     Task<string?> GetActiveSessionIdAsync(TelegramConversationScope conversation, CancellationToken cancellationToken);
 
+    Task<TelegramInputBundle?> WithSelectedSessionAsync(
+        TelegramConversationScope scope, string expectedId, Func<Task<TelegramInputBundle?>> operation, CancellationToken cancellationToken);
+
     Task SetActiveSessionIdAsync(TelegramConversationScope conversation, string sessionId, CancellationToken cancellationToken);
 
     Task ClearActiveSessionAsync(TelegramConversationScope conversation, CancellationToken cancellationToken);
@@ -96,6 +99,8 @@ internal interface ITelegramBotStateStore
         TelegramConversationScope conversation,
         CancellationToken cancellationToken);
 
+    Task BindQueueEditAsync(TelegramQueuedPrompt prompt, int messageId, CancellationToken cancellationToken);
+
     Task<TelegramQueuedPrompt?> TryUpdateQueuedPromptTextAsync(string promptId, long? ownerUserId, string text, CancellationToken cancellationToken);
 
     Task<TelegramQueuedPrompt?> TryUpdateQueuedPromptTextAsync(
@@ -146,9 +151,12 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
     private readonly Mutex? _instanceLock;
     private readonly TimeProvider _timeProvider;
 
-    public TelegramBotStateStore(IOptions<CodexTelegramOptions> options)
+    private readonly ITelegramInputBundleStore? _drafts;
+
+    public TelegramBotStateStore(IOptions<CodexTelegramOptions> options, ITelegramInputBundleStore? drafts = null)
         : this(options, TimeProvider.System)
     {
+        _drafts = drafts;
     }
 
     internal TelegramBotStateStore(IOptions<CodexTelegramOptions> options, TimeProvider timeProvider)
@@ -317,20 +325,47 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
             : null;
     }
 
+    // Always take the selection lock before the draft lock. Only local draft I/O belongs here.
+    public async Task<TelegramInputBundle?> WithSelectedSessionAsync(
+        TelegramConversationScope scope, string expectedId, Func<Task<TelegramInputBundle?>> operation, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            TelegramBotState state = await LoadStateCoreAsync(cancellationToken).ConfigureAwait(false);
+            string? selected = state.ActiveSessionsByScope.GetValueOrDefault(scope.ToStorageKey());
+            if (selected == expectedId)
+            {
+                return await operation().ConfigureAwait(false);
+            }
+
+            if (_drafts is not null)
+            {
+                await _drafts.PauseOtherSessionsAsync(scope, selected, cancellationToken).ConfigureAwait(false);
+            }
+
+            return null;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     public Task SetActiveSessionIdAsync(TelegramConversationScope conversation, string sessionId, CancellationToken cancellationToken)
         => MutateAsync(state =>
         {
             state.ActiveSessionsByScope[conversation.ToStorageKey()] = sessionId;
             AddTrackedSession(state, sessionId);
             return state;
-        }, cancellationToken);
+        }, cancellationToken, changesSelection: true);
 
     public Task ClearActiveSessionAsync(TelegramConversationScope conversation, CancellationToken cancellationToken)
         => MutateAsync(state =>
         {
             state.ActiveSessionsByScope.Remove(conversation.ToStorageKey());
             return state;
-        }, cancellationToken);
+        }, cancellationToken, changesSelection: true);
 
     public async Task<string?> GetActiveProjectWorkingDirectoryAsync(TelegramConversationScope conversation, CancellationToken cancellationToken)
     {
@@ -424,7 +459,7 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
             }
 
             return state;
-        }, cancellationToken);
+        }, cancellationToken, changesSelection: true);
 
     public Task TrackSessionAsync(string sessionId, CancellationToken cancellationToken)
         => MutateAsync(state =>
@@ -552,6 +587,19 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
         }
     }
 
+    public Task BindQueueEditAsync(TelegramQueuedPrompt prompt, int messageId, CancellationToken cancellationToken)
+        => MutateAsync(state =>
+        {
+            int index = state.QueuedPrompts.FindIndex(item => item.Id == prompt.Id && item.UserId == prompt.UserId
+                && item.ConversationScope == prompt.ConversationScope);
+            if (index >= 0)
+            {
+                state.QueuedPrompts[index] = state.QueuedPrompts[index] with { EditReplyMessageId = messageId };
+            }
+
+            return state;
+        }, cancellationToken);
+
     public async Task<TelegramQueuedPrompt?> TryUpdateQueuedPromptTextAsync(
         string promptId,
         long? ownerUserId,
@@ -568,7 +616,7 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
                 return null;
             }
 
-            TelegramQueuedPrompt updated = state.QueuedPrompts[index] with { Text = text };
+            TelegramQueuedPrompt updated = state.QueuedPrompts[index] with { Text = text, EditReplyMessageId = null };
             state.QueuedPrompts[index] = updated;
             await SaveStateCoreAsync(state, cancellationToken).ConfigureAwait(false);
             return updated;
@@ -598,7 +646,7 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
                 return null;
             }
 
-            TelegramQueuedPrompt updated = state.QueuedPrompts[index] with { Text = text };
+            TelegramQueuedPrompt updated = state.QueuedPrompts[index] with { Text = text, EditReplyMessageId = null };
             state.QueuedPrompts[index] = updated;
             await SaveStateCoreAsync(state, cancellationToken).ConfigureAwait(false);
             return updated;
@@ -658,13 +706,26 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
             return state;
         }, cancellationToken);
 
-    private async Task MutateAsync(Func<TelegramBotState, TelegramBotState> updater, CancellationToken cancellationToken)
+    private async Task MutateAsync(Func<TelegramBotState, TelegramBotState> updater, CancellationToken cancellationToken, bool changesSelection = false)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             TelegramBotState state = await LoadStateCoreAsync(cancellationToken).ConfigureAwait(false);
+            var previous = changesSelection && _drafts is not null ? new Dictionary<string, string>(state.ActiveSessionsByScope) : null;
             state = updater(state);
+            if (previous is not null)
+            {
+                foreach (string key in previous.Keys.Union(state.ActiveSessionsByScope.Keys))
+                {
+                    string? current = state.ActiveSessionsByScope.GetValueOrDefault(key);
+                    if (previous.GetValueOrDefault(key) != current && TelegramConversationScope.TryParseStorageKey(key, out var scope))
+                    {
+                        await _drafts!.PauseOtherSessionsAsync(scope, current, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+            }
+
             await SaveStateCoreAsync(state, cancellationToken).ConfigureAwait(false);
         }
         finally

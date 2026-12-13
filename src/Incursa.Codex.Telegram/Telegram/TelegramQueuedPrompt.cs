@@ -31,6 +31,11 @@ internal sealed record TelegramQueuedPrompt(
     string? CommandId = null,
     string? RunId = null)
 {
+    // A receipt may only steer the turn that was active at enqueue time.
+    public string? ApplyToTurnId { get; init; }
+
+    public int? EditReplyMessageId { get; init; }
+
     /// <summary>
     /// Gets the Telegram conversation that owns this queued prompt.
     /// </summary>

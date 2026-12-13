@@ -7,6 +7,58 @@ namespace Incursa.Codex.Telegram.Tests;
 public sealed class TelegramInputBundleStoreTests
 {
     [Fact]
+    public async Task SavedDraftSurvivesRestartUntilNormalExpiryAndStaleActionsCannotClaimItsFile()
+    {
+        using TemporaryDirectory temp = TemporaryDirectory.Create();
+        ManualTimeProvider clock = new(DateTimeOffset.Parse("2026-05-23T10:00:00Z"));
+        TelegramInputBundleStore store = CreateStore(temp.Path, clock);
+        TelegramConversationScope topic = new(1234, 55);
+        TelegramConversationScope other = new(1234, 56);
+        string path = CreateAttachment(temp, "note.txt");
+        CancellationToken token = CancellationToken.None;
+        var draft = await store.AppendAsync(new(topic, 42, "checkout", "Checkout", TelegramInputBundleIntent.SendNow,
+            "Check tax", "text", [new TelegramAttachmentDescriptor(path, "note.txt", "text/plain", IsImage: false)], 1, "trace"), token);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await store.PauseOtherSessionsAsync(topic, "search", token);
+        store = CreateStore(temp.Path, clock);
+        Assert.Null(await store.TryGetOpenBundleAsync(topic, 42, token));
+        Assert.Null(await store.TryGetBundleAsync(draft.Id, 43, topic, token));
+        Assert.Null(await store.TryGetBundleAsync(draft.Id, 42, other, token));
+        var saved = Assert.Single(await store.ListAsync(topic, token));
+        Assert.Equal(TelegramInputBundleStatus.Paused, saved.Status);
+        var resumed = await store.TryResumeAsync(saved, token);
+        Assert.NotNull(resumed);
+        Assert.True(resumed.IsHeld);
+        Assert.Null(await store.TrySubmitBundleAsync(draft.Id, 42, topic, TelegramInputBundleIntent.SendNow, token, draft.UpdatedAt));
+        Assert.Null(await store.TryCancelAsync(draft.Id, 42, topic, token, draft.UpdatedAt));
+        Assert.True(File.Exists(path));
+        await store.PauseOtherSessionsAsync(topic, null, token);
+        clock.Advance(TimeSpan.FromMinutes(31));
+        Assert.Equal(draft.Id, Assert.Single(await store.ExpireAsync(token)).Id);
+        Assert.False(File.Exists(path));
+        Assert.Null(await store.TryResumeAsync(saved, token));
+    }
+
+    [Fact]
+    public async Task TimerAndManualSendCanOnlyClaimADraftOnce()
+    {
+        using TemporaryDirectory temp = TemporaryDirectory.Create();
+        ManualTimeProvider clock = new(DateTimeOffset.Parse("2026-05-23T10:00:00Z"));
+        var store = CreateStore(temp.Path, clock);
+        TelegramConversationScope scope = new(1234, null);
+        var token = CancellationToken.None;
+        var draft = await store.AppendAsync(new(scope, 42, "checkout", "Checkout", TelegramInputBundleIntent.SendNow,
+            "Check tax", "text", null, 1, "trace"), token);
+        Task<TelegramInputBundle?> Claim() =>
+            store.TrySubmitBundleAsync(draft.Id, 42, scope, TelegramInputBundleIntent.SendNow, token, draft.UpdatedAt);
+        Assert.Single(await Task.WhenAll(Claim(), Claim()), claimed => claimed is not null);
+        Assert.Null(await store.TryCancelAsync(draft.Id, 42, scope, token, draft.UpdatedAt));
+        var reopened = await store.TryReopenSubmittedBundleAsync(draft.Id, 42, scope, token);
+        Assert.NotNull(reopened);
+        Assert.True(reopened.IsHeld);
+    }
+
+    [Fact]
     public async Task GetOrCreateActiveAsync_ReusesOpenBundleAndPersistsPayload()
     {
         using TemporaryDirectory temp = TemporaryDirectory.Create();
@@ -47,7 +99,7 @@ public sealed class TelegramInputBundleStoreTests
     }
 
     [Fact]
-    public async Task AppendAsync_ReusesOpenBundleWithoutRetargetingExistingDraft()
+    public async Task AppendAsync_PausesPreviousSessionAndStartsSeparateDraft()
     {
         using TemporaryDirectory temp = TemporaryDirectory.Create();
         ManualTimeProvider clock = new(DateTimeOffset.Parse("2026-05-23T10:00:00Z"));
@@ -81,13 +133,16 @@ public sealed class TelegramInputBundleStoreTests
                 "trace-2"),
             CancellationToken.None);
 
-        Assert.Equal(first.Id, second.Id);
-        Assert.Equal("thread-1", second.SessionId);
-        Assert.Equal("First session", second.SessionName);
-        Assert.Equal(TelegramInputBundleIntent.SendNow, second.Intent);
-        Assert.Equal("trace-1", second.TraceId);
-        Assert.Equal(["first note", "second note"], second.TextParts.Select(part => part.Text).ToArray());
-        Assert.Equal([1, 2], second.SourceMessageIds);
+        Assert.NotEqual(first.Id, second.Id);
+        Assert.Equal("thread-2", second.SessionId);
+        Assert.Equal("Second session", second.SessionName);
+        Assert.Equal(TelegramInputBundleIntent.SteerCurrentTurn, second.Intent);
+        Assert.Equal("trace-2", second.TraceId);
+        Assert.Equal("second note", second.CombinedText);
+        Assert.Equal([2], second.SourceMessageIds);
+        TelegramInputBundle saved = Assert.IsType<TelegramInputBundle>(await store.TryGetAsync(first.Id, CancellationToken.None));
+        Assert.Equal(TelegramInputBundleStatus.Paused, saved.Status);
+        Assert.Equal("first note", saved.CombinedText);
     }
 
     [Fact]

@@ -74,15 +74,15 @@ The following are proposed checks, not recorded results. Configure `TelegramOutp
 
 1. With `OpenAI:ApiKey` missing, send a voice note and confirm the failure explains the missing key.
 2. With `OpenAI:FfmpegPath` invalid, send a voice note that requires transcoding and confirm the failure identifies `ffmpeg`, explains that voice transcription is optional, and does not route the failed audio to Codex.
-3. With the default `TelegramInput:DefaultCaptureMode` of `BundleAlways`, send a short text prompt while idle and confirm it opens an editable input bundle card instead of starting a turn immediately.
+3. In the default `Chat` mode, send short text while idle and confirm the turn starts immediately. Send a voice note and confirm the transcription card becomes a draft.
 4. Send a near-empty or zero-duration voice note and confirm the bot rejects it before download/transcription.
 5. Send or simulate audio longer than `TelegramBot:MaxAudioDurationSeconds` and confirm the bot rejects it before download/transcription.
 6. With a test HTTP handler that remains open, set `OpenAI:RequestTimeoutSeconds` to a short test value and confirm the bot reports a transcription timeout; with the default settings, a request is allowed up to 15 minutes instead of the default 100-second `HttpClient` ceiling.
 7. Send an image attachment with a prompt while the bundle is open and confirm the existing bundle card is edited in place rather than a separate Codex turn being started.
-8. Tap `Steer current turn` and confirm Codex receives the transcript/text plus image input items.
+8. With a local task running and attachment steering enabled, tap **Apply now** and confirm Codex receives the text and image once.
 9. Repeat with `Queue next` and confirm attachment files are copied under the configured data root before the queued bundle is persisted.
-10. Tap `Clear` on a bundle with text and attachments and confirm the card remains open, content count resets, and durable attachment copies are removed.
-11. Tap `Cancel` on a bundle with attachments and confirm the durable attachment files are deleted.
+10. Tap **Hold**, add text and wait past the dispatch interval. Confirm nothing sends. Restart the bot, then tap **Restart timer** and verify the full countdown.
+11. Tap **Discard** on a draft with attachments and confirm the durable attachment files are deleted.
 12. Delete the editable bundle card in Telegram, send another note into the same open bundle, and confirm a replacement card appears and future bundle updates edit the replacement instead of creating repeated duplicates.
 13. Simulate or force a bundle send/steer failure and confirm the bundle remains open for retry with its attachments intact.
 14. Simulate or force slow bundle steering acceptance and confirm the bot posts a durable pending message, then later reports success or failure.
@@ -90,16 +90,19 @@ The following are proposed checks, not recorded results. Configure `TelegramOutp
 16. With `TelegramInput:DefaultCaptureMode` temporarily set to `ImmediateText`, send a very long plain-text prompt while idle and confirm it opens an input bundle instead of starting a turn on the first chunk, then send the next chunk and confirm it stays in the same bundle.
 17. Leave an input bundle untouched for `TelegramInput:AutoDispatchAfterSeconds` and confirm it auto-sends when idle, auto-queues when the target session is busy, and does not auto-steer without an explicit button tap.
 18. Send an audio file larger than the OpenAI transcription limit and confirm the failure is clear.
+19. Switch sessions with an open draft in a private chat and a trusted topic. Wait past the timer and tap an old send button. Confirm neither action sends anything. Send a new message, then return and use `/drafts` to recover the original content. Verify a second user and a different topic cannot recover it. Check expiry removes saved files.
+20. Switch during transcription and confirm the note stays unsent. With a pending Plan question, check a text answer, a confirmed voice answer and the choice to append to an existing draft. Verify no unrelated turn starts.
+21. In the Mini App, check session controls, model and usage with no goal and after clearing one. Edit a goal, blur it, wait two polls, switch sessions and return. Check failed save, reconnect, successful save and discard with keyboard navigation, large text and a screen reader.
 
 ## Queueing And Long Output
 
 1. Send a prompt that produces a long response and confirm the Telegram chunks arrive in order.
-2. While a turn is active, send another prompt and confirm the bot shows an input bundle card with Steer current turn and Queue next choices.
+2. While a task is active, send short text. Expect one queue receipt with **Edit** and **Remove**. Confirm a delivery backlog alone never offers **Apply now**.
 3. In two topics, trigger overlapping long responses and confirm one topic does not starve the other.
-4. Send `/queue` during the active turn and confirm queued prompts appear in FIFO order with Send now, Edit, and Delete buttons.
+4. Send `/queue` during the active turn and confirm FIFO order. Use **Edit**, reply to the request, then reply again. Only the first edit should apply.
 5. Edit one queued prompt with `/queue edit <id> <new text>` and confirm the queued preview updates.
 6. Delete one queued prompt and confirm only that queued item is removed.
-7. Use Send now on one queued prompt while the turn is active and confirm it is sent as steering rather than waiting for normal queue drain.
+7. Use **Apply now** while the task is active and confirm the input reaches it once. Repeat after the original task ends and verify no input is applied to a different task.
 8. Simulate or force slow queued steering acceptance and confirm the bot posts a durable pending message, then later reports success or requeues on failure.
 9. Send `/outbound` during a backlog and confirm pending destination and chunk counts are plausible.
 10. Enable `/debug capture on`, reproduce a long output, then send `/debug capture latest` and confirm diagnostics answer whether Telegram received the input, whether it was bundled/sent/queued/steered, whether Codex send/plan started, whether Codex saw a terminal event, how many assistant-output characters were captured, how many Telegram chunks were queued and sent, whether chunks are pending, and whether compaction, rate limits, timeouts, or send failures occurred.
