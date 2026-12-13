@@ -66,6 +66,7 @@ p { color: var(--muted); font-size: 13px; line-height: 1.45; }
 
 .session-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 21px; }
 .session-identity { min-width: 0; }
+#session-name-input-discard { flex-shrink: 0; margin-left: 10px; }
 .session-name-form { display: flex; align-items: center; max-width: min(100%, 560px); margin-bottom: 10px; }
 .session-name-form input { min-width: 0; width: 100%; padding: 8px 13px; border: 1px solid var(--border-strong); border-radius: 9px; color: var(--ink); background: var(--surface); font-size: clamp(18px, 2.6vw, 24px); font-weight: 650; letter-spacing: -.03em; }
 .edit-button { width: 32px; height: 32px; flex: 0 0 auto; margin-left: -40px; border: 0; border-radius: 7px; color: var(--muted-strong); background: transparent; }
@@ -104,7 +105,7 @@ p { color: var(--muted); font-size: 13px; line-height: 1.45; }
 textarea, .select-control { width: 100%; border: 1px solid var(--border-strong); border-radius: 8px; color: var(--ink); background: #0e1921; }
 textarea { min-height: 94px; resize: vertical; padding: 11px 12px; line-height: 1.45; }
 textarea::placeholder { color: #72858e; }
-.form-actions { display: flex; align-items: center; gap: 9px; margin-top: 11px; }
+.form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; margin-top: 11px; }
 .confirmation-line { margin-top: 11px; color: var(--accent); font-size: 12px; }
 .goal-secondary-actions { min-height: 22px; margin-top: 6px; text-align: right; }
 .text-button { padding: 5px 0; color: var(--muted); font-size: 12px; }

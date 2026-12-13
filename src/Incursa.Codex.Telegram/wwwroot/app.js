@@ -11,6 +11,40 @@
   const byId = (id) => document.getElementById(id);
   const root = document.documentElement;
 
+  // Unsaved form values live only in this webview. Polling can change the
+  // selected session even while a control has focus.
+  const edits = new Map();
+  function editKey(id, data = state.data) {
+    const owner = data?.user?.id;
+    const session = id === "global-instructions-input" ? "global" : data?.currentSession?.id;
+    return JSON.stringify([owner, session, id]);
+  }
+  function renderField(id, saved) {
+    const field = byId(id), key = editKey(id);
+    const value = edits.get(key) ?? saved ?? "";
+    if (field.value !== value) field.value = value;
+    byId(id + "-discard").hidden = !edits.has(key);
+  }
+  function trackEdits(id, read) {
+    const field = byId(id);
+    field.addEventListener("input", () => {
+      const key = editKey(id);
+      if (field.value === read()) edits.delete(key);
+      else edits.set(key, field.value);
+      byId(id + "-discard").hidden = !edits.has(key);
+      if (id === "goal-input") renderGoal(state.data.currentSession);
+    });
+    byId(id + "-discard").addEventListener("click", () => {
+      edits.delete(editKey(id));
+      if (id === "goal-input") renderGoal(state.data.currentSession);
+      else renderField(id, read());
+      field.focus();
+    });
+  }
+  trackEdits("session-name-input", () => state.data?.currentSession?.name || "Unnamed session");
+  trackEdits("goal-input", () => state.data?.currentSession?.goal?.objective || "");
+  trackEdits("global-instructions-input", () => state.data?.globalInstructions?.text || "");
+
   const previewNow = Date.now();
   const previewData = {
     user: { id: 0, firstName: "Preview", username: "local" },
@@ -106,22 +140,43 @@
     const current = data.currentSession;
     if (!current) { byId("session-screen").hidden = true; byId("empty-state").hidden = false; byId("repository-label").textContent = "Codex session"; return; }
     byId("empty-state").hidden = true; byId("session-screen").hidden = false; byId("repository-label").textContent = current.repository || "Codex session";
-    const nameInput = byId("session-name-input"); if (document.activeElement !== nameInput) nameInput.value = current.name || "Unnamed session";
+    renderField("session-name-input", current.name || "Unnamed session");
     byId("session-repository").lastElementChild.textContent = current.repository || "Repository unavailable"; byId("session-path").textContent = current.workingDirectory || "Working directory unavailable";
     const strip = byId("activity-strip"), status = current.activityStatus || "Disconnected"; strip.dataset.state = status === "Disconnected" ? "disconnected" : status === "Waiting for you" ? "waiting" : status === "Ready" ? "ready" : "working"; byId("activity-status").textContent = status;
     byId("activity-description").textContent = current.activityDescription || (status === "Ready" ? "Waiting for the next turn" : "Runtime activity is being observed");
     updateElapsed(current);
-    renderGoal(current); renderSettings(current); renderUsage(data.usage); renderGlobalLink(data.globalInstructions); renderSessionSwitcher(data);
+    renderGoal(current);
+    const settingsKey = JSON.stringify([current.id, current.models, current.currentModel, current.nextModel, current.currentThinkingEffort, current.nextThinkingEffort, status]);
+    if (state.settingsKey !== settingsKey) {
+      renderSettings(current);
+      state.settingsKey = settingsKey;
+    }
+    renderUsage(data.usage);
+    renderGlobalLink(data.globalInstructions);
+    if (byId("session-switch-list").hidden || state.switchSessionId !== current.id) renderSessionSwitcher(data);
+    state.switchSessionId = current.id;
   }
   function updateElapsed(current) {
     const seconds = current.activityStartedAtUtc ? Math.max(current.activityElapsedSeconds || 0, Math.floor((Date.now() - new Date(current.activityStartedAtUtc).getTime()) / 1000)) : 0;
     byId("activity-elapsed").textContent = current.activityStatus === "Ready" || current.activityStatus === "Disconnected" ? "—" : formatElapsed(seconds);
   }
   function renderGoal(current) {
-    const goal = current.goal; const input = byId("goal-input"); if (document.activeElement !== input) input.value = goal?.objective || "";
-    const stateLabel = byId("goal-state"); stateLabel.textContent = goal ? goal.status || "Active" : "No goal"; stateLabel.dataset.state = (goal?.status || "").toLowerCase();
-    const confirmation = byId("goal-confirmation"); confirmation.hidden = !goal; if (goal) confirmation.textContent = `${goal.status || "Active"} · accepted by Codex`;
-    const statusButton = byId("goal-status-button"); statusButton.hidden = !goal || ["Complete", "completed", "Completed"].includes(goal.status); statusButton.textContent = String(goal.status).toLowerCase() === "paused" ? "Resume goal" : "Pause goal";
+    const goal = current.goal;
+    renderField("goal-input", goal?.objective);
+    const status = String(goal?.status || "Active");
+    const label = byId("goal-state");
+    label.textContent = goal ? status : "No goal";
+    label.dataset.state = goal ? status.toLowerCase() : "";
+    const confirmation = byId("goal-confirmation");
+    const statusButton = byId("goal-status-button");
+    byId("goal-clear-button").hidden = !goal;
+    const dirty = edits.has(editKey("goal-input"));
+    confirmation.hidden = !goal && !dirty;
+    const message = dirty ? "Unsaved changes" : `${status} · accepted by Codex`;
+    if (confirmation.textContent !== message) confirmation.textContent = message;
+    statusButton.hidden = !goal || ["complete", "completed"].includes(status.toLowerCase());
+    if (!goal) return;
+    statusButton.textContent = status.toLowerCase() === "paused" ? "Resume goal" : "Pause goal";
   }
   function renderSettings(current) {
     const modelSelect = byId("model-select"), effortSelect = byId("effort-select"), models = (current.models || []).filter(model => !model.hidden);
@@ -169,31 +224,96 @@
     let result = null; try { result = await response.json(); } catch { /* Empty error responses are handled below. */ }
     if (!response.ok) throw new Error(result?.error || "The requested change could not be completed."); return result;
   }
-  async function updateSession(action, extra = {}) { const sessionId = state.data?.currentSession?.id; if (!sessionId) return; try { const result = await postJson("/api/mini-app/session/actions", { sessionId, action, ...extra }); showNotice(action === "update_model" ? "Next-turn settings saved and accepted by Codex." : result?.outcomeCode === "goal_cleared_by_codex" ? "Goal cleared by Codex." : "Change accepted by Codex."); await load(); } catch (error) { showNotice(error.message, true); } }
-  async function selectSession(sessionId) { try { await postJson("/api/mini-app/session/actions", { sessionId, action: "select" }); byId("session-switch-list").hidden = true; byId("session-switch-button").setAttribute("aria-expanded", "false"); showNotice("Session selected for this Telegram conversation."); await load(); } catch (error) { showNotice(error.message, true); } }
+  async function updateSession(action, extra = {}) {
+    const sessionId = state.data?.currentSession?.id;
+    if (!sessionId) return;
+    const field = action === "rename" ? "session-name-input"
+      : ["set_goal", "clear_goal"].includes(action) ? "goal-input" : null;
+    const key = field && editKey(field);
+    const submitted = edits.get(key);
+    try {
+      const result = await postJson("/api/mini-app/session/actions", { sessionId, action, ...extra });
+      if (key && edits.get(key) === submitted) edits.delete(key);
+      await load();
+      if (!state.stale && state.data?.currentSession?.id === sessionId) {
+        showNotice(action === "update_model" ? "Next-turn settings saved and accepted by Codex."
+          : result?.outcomeCode === "goal_cleared_by_codex" ? "Goal cleared by Codex." : "Change accepted by Codex.");
+      }
+    } catch (error) {
+      if (action === "update_model" && state.data?.currentSession?.id === sessionId) {
+        renderSettings(state.data.currentSession);
+      }
+      showNotice(error.message, true);
+    }
+  }
+  async function selectSession(sessionId) { try { await postJson("/api/mini-app/session/actions", { sessionId, action: "select" }); byId("session-switch-list").hidden = true; byId("session-switch-button").setAttribute("aria-expanded", "false"); await load(); if (state.data?.currentSession?.id === sessionId) showNotice("Session selected. Use /drafts in Telegram to review saved input."); } catch (error) { showNotice(error.message, true); } }
   async function saveGoal(event) { event.preventDefault(); const objective = byId("goal-input").value.trim(); if (!objective) { showNotice("Enter a goal or use Clear to remove the current goal.", true); return; } await updateSession("set_goal", { objective }); }
   async function clearGoal() { if (!window.confirm("Clear the goal for this session?")) return; await updateSession("clear_goal"); }
   async function saveName(event) { event.preventDefault(); const name = byId("session-name-input").value.trim(); if (!name) { showNotice("Session name cannot be empty.", true); return; } await updateSession("rename", { name }); }
   async function saveSettings() { await updateSession("update_model", { model: byId("model-select").value || null, reasoningEffort: byId("effort-select").value || null }); }
-  async function saveInstructions(clear = false) { try { const result = await postJson("/api/mini-app/instructions", { text: clear ? "" : byId("global-instructions-input").value }); byId("global-instructions-input").value = result.text || ""; byId("global-application-state").textContent = "Saved. New sessions receive this version; an active session adopts it at the next safe boundary."; showNotice("Global instructions saved. No prompt was sent and current work was not interrupted."); if (state.data) state.data.globalInstructions = result; renderGlobalLink(result); } catch (error) { showNotice(error.message, true); } }
-  function openGlobalInstructions() { const drawer = byId("global-drawer"); drawer.hidden = false; byId("global-instructions-input").value = state.data?.globalInstructions?.text || ""; byId("global-instructions-input").focus(); }
+  async function saveInstructions(clear = false) {
+    const id = "global-instructions-input", key = editKey(id), submitted = edits.get(key);
+    try {
+      const result = await postJson("/api/mini-app/instructions", { text: clear ? "" : byId(id).value });
+      if (edits.get(key) === submitted) edits.delete(key);
+      if (key !== editKey(id)) return;
+      if (state.data) state.data.globalInstructions = result;
+      renderField(id, result.text);
+      byId("global-application-state").textContent = "Saved. Changes apply to new sessions and the next turn.";
+      renderGlobalLink(result);
+    } catch (error) { byId("global-application-state").textContent = error.message; }
+  }
+  function openGlobalInstructions() {
+    byId("global-drawer").hidden = false;
+    renderField("global-instructions-input", state.data?.globalInstructions?.text);
+    byId("global-instructions-input").focus();
+  }
   function closeGlobalInstructions() { byId("global-drawer").hidden = true; }
 
-  function render(data) { state.data = data; byId("empty-state").hidden = !!data.currentSession; renderSession(data); const globalInput = byId("global-instructions-input"); if (document.activeElement !== globalInput) globalInput.value = data.globalInstructions?.text || ""; }
+  function render(data) {
+    if (state.data?.currentSession?.id !== data.currentSession?.id && byId("session-screen").contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    state.data = data;
+    renderField("global-instructions-input", data.globalInstructions?.text);
+    byId("empty-state").querySelector("h1").textContent = data.currentSessionError ? "Session unavailable" : "No active session";
+    byId("empty-state").querySelector("p").textContent = data.currentSessionError || "Open a session in Telegram to use its control panel.";
+    renderSession(data);
+  }
   function renderUnavailable() { byId("session-screen").hidden = true; byId("empty-state").hidden = false; byId("repository-label").textContent = "Codex session"; }
   async function load() {
-    loadController?.abort(); loadController = new AbortController(); const { signal } = loadController; setBadge("Connecting", "neutral");
+    loadController?.abort(); loadController = new AbortController(); const { signal } = loadController;
+    if (!lastLiveData) setBadge("Connecting", "neutral");
     if (!telegram && !browserSessionToken && !explicitPreview) { await beginBrowserPairing(); return; }
+    let data;
     try {
       const response = await fetch("/api/mini-app/bootstrap", { headers: authHeaders(), credentials: "same-origin", signal });
       if (response.status === 401 && !telegram && browserSessionToken) { browserSessionToken = null; sessionStorage.removeItem("codexTelegramBrowserSession"); await beginBrowserPairing(); return; }
       if (response.status === 401) throw new Error("Open this Mini App from Telegram to connect your account."); if (!response.ok) throw new Error(`Mini App is not enabled on this host (${response.status}).`);
-      const data = await response.json(); if (signal.aborted) return; state.preview = false; state.stale = false; lastLiveData = data; setBadge("Live", "success"); render(data); showNotice("");
+      data = await response.json();
+      if (signal.aborted) return;
     } catch (error) {
       if (signal.aborted) return;
       if (explicitPreview) { state.preview = true; setBadge("Preview", "warning"); render(previewData); showNotice(`${error.message || "Live data is unavailable."} This is explicit local preview data.`, true); }
-      else if (lastLiveData) { state.stale = true; setBadge("Stale", "warning"); render(lastLiveData); showNotice(`${error.message || "Live data is unavailable."} Showing the last confirmed session snapshot.`, true); }
+      else if (lastLiveData) { state.stale = true; setBadge("Stale", "warning"); showNotice(`${error.message || "Live data is unavailable."} Showing the last confirmed session snapshot.`, true); }
       else { setBadge("Disconnected", "danger"); renderUnavailable(); showNotice(error.message || "The Mini App could not load live data.", true); }
+      return;
+    }
+
+    try {
+      render(data);
+      lastLiveData = data;
+      state.preview = false;
+      if (state.stale || state.renderError || !state.loaded) showNotice("");
+      state.loaded = true;
+      state.stale = false;
+      state.renderError = false;
+      if (byId("connection-badge").textContent !== "Live") setBadge("Live", "success");
+    } catch (error) {
+      state.renderError = true;
+      setBadge("Display error", "danger");
+      showNotice("Some controls could not be displayed. Refresh to try again.", true);
+      console.error(error);
     }
   }
 

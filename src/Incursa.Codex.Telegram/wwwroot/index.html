@@ -7,7 +7,7 @@
   <title>Codex session</title>
   <link rel="stylesheet" href="/vendor/incursa-ui-kit/dist/inc-design-language.css">
   <link rel="stylesheet" href="/vendor/incursa-ui-kit/dist/web-components/style.css">
-  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/app.css?v=2">
   <script src="https://telegram.org/js/telegram-web-app.js?63"></script>
   <script type="module" src="/vendor/incursa-ui-kit/dist/web-components/index.js"></script>
 </head>
@@ -42,20 +42,20 @@
         <div class="session-header">
           <div class="session-identity">
             <p class="section-kicker">Session</p>
-            <form id="session-name-form" class="session-name-form"><label class="sr-only" for="session-name-input">Session name</label><input id="session-name-input" name="name" maxlength="160" autocomplete="off"><button class="edit-button" type="submit" aria-label="Save session name" title="Save session name">↗</button></form>
+            <form id="session-name-form" class="session-name-form"><label class="sr-only" for="session-name-input">Session name</label><input id="session-name-input" name="name" maxlength="160" autocomplete="off"><button class="edit-button" type="submit" aria-label="Save session name" title="Save session name">↗</button><button id="session-name-input-discard" type="button" class="text-button" aria-label="Discard unsaved name changes" hidden>Discard edits</button></form>
             <h1 id="session-heading" class="sr-only">Current Codex session</h1>
             <div id="session-repository" class="repository-line"><span aria-hidden="true">⌂</span><span>—</span></div><div id="session-path" class="session-path">—</div>
           </div>
           <div class="session-switch-wrap"><button id="session-switch-button" class="secondary-button" type="button" aria-expanded="false" aria-controls="session-switch-list">⇄ <span>Switch session</span>⌄</button><div id="session-switch-list" class="session-switch-list" hidden></div></div>
         </div>
 
-        <div id="activity-strip" class="activity-strip" data-state="ready" aria-live="polite"><div class="activity-heading"><span class="activity-dot" aria-hidden="true"></span><strong id="activity-status">Ready</strong><span aria-hidden="true">·</span><span id="activity-elapsed">—</span></div><div id="activity-description" class="activity-description">Waiting for the next turn</div></div>
+        <div id="activity-strip" class="activity-strip" data-state="ready" aria-live="polite"><div class="activity-heading"><span class="activity-dot" aria-hidden="true"></span><strong id="activity-status">Ready</strong><span aria-hidden="true">·</span><span id="activity-elapsed" aria-live="off">—</span></div><div id="activity-description" class="activity-description">Waiting for the next turn</div></div>
 
         <div class="control-grid">
           <section class="control-panel goal-panel" aria-labelledby="goal-title">
             <div class="panel-heading"><div><h2 id="goal-title">Goal</h2><p>What this session is trying to accomplish.</p></div><span id="goal-state" class="state-label">No goal</span></div>
-            <form id="goal-form"><label class="sr-only" for="goal-input">Session goal</label><textarea id="goal-input" name="objective" rows="4" maxlength="4000" placeholder="Set a goal for this session"></textarea><div class="form-actions"><button id="goal-save-button" class="primary-button" type="submit">Save</button><button id="goal-clear-button" class="secondary-button" type="button">Clear</button></div></form>
-            <div id="goal-confirmation" class="confirmation-line" hidden></div><div class="goal-secondary-actions"><button id="goal-status-button" class="text-button" type="button" hidden></button></div>
+            <form id="goal-form"><label class="sr-only" for="goal-input">Session goal</label><textarea id="goal-input" name="objective" rows="4" maxlength="4000" placeholder="Set a goal for this session"></textarea><div class="form-actions"><button id="goal-save-button" class="primary-button" type="submit">Save</button><button id="goal-input-discard" type="button" class="text-button" aria-label="Discard unsaved goal changes" hidden>Discard edits</button><button id="goal-clear-button" class="secondary-button" type="button">Clear</button></div></form>
+            <div id="goal-confirmation" role="status" class="confirmation-line" hidden></div><div class="goal-secondary-actions"><button id="goal-status-button" class="text-button" type="button" hidden></button></div>
           </section>
 
           <section class="control-panel settings-panel" aria-labelledby="settings-title">
@@ -70,10 +70,10 @@
         <button id="global-card-button" class="global-link" type="button"><span class="global-link-icon" aria-hidden="true">▤</span><span class="global-link-copy"><strong>Global instructions</strong><span>Applies to new sessions; current session adopts them at the next safe boundary.</span></span><span class="global-link-arrow" aria-hidden="true">›</span></button>
       </section>
 
-      <aside id="global-drawer" class="global-drawer" hidden aria-labelledby="global-drawer-title"><div class="drawer-heading"><div><p class="section-kicker">Shared profile</p><h2 id="global-drawer-title">Global instructions</h2><p>These instructions affect all new sessions on this configured host. An existing session adopts saved changes at its next supported safe boundary.</p></div><button id="global-close-button" class="icon-button" type="button" aria-label="Close global instructions">×</button></div><label class="sr-only" for="global-instructions-input">Global instructions</label><textarea id="global-instructions-input" rows="9" maxlength="8000" placeholder="Keep responses concise. Report what changed, what you tested, and anything unresolved."></textarea><div class="form-actions"><button id="global-save-button" class="primary-button" type="button">Save</button><button id="global-clear-button" class="secondary-button" type="button">Clear</button></div><div id="global-application-state" class="drawer-note">Saved instructions are not a chat message and will not interrupt work.</div></aside>
+      <aside id="global-drawer" class="global-drawer" hidden aria-labelledby="global-drawer-title"><div class="drawer-heading"><div><p class="section-kicker">Shared profile</p><h2 id="global-drawer-title">Global instructions</h2><p>These instructions affect all new sessions on this configured host. An existing session adopts saved changes at its next supported safe boundary.</p></div><button id="global-close-button" class="icon-button" type="button" aria-label="Close global instructions">×</button></div><label class="sr-only" for="global-instructions-input">Global instructions</label><textarea id="global-instructions-input" rows="9" maxlength="8000" placeholder="Keep responses concise. Report what changed, what you tested, and anything unresolved."></textarea><div class="form-actions"><button id="global-save-button" class="primary-button" type="button">Save</button><button id="global-instructions-input-discard" type="button" class="text-button" aria-label="Discard unsaved instructions changes" hidden>Discard edits</button><button id="global-clear-button" class="secondary-button" type="button">Clear</button></div><div id="global-application-state" role="status" class="drawer-note">Saved instructions are not a chat message and will not interrupt work.</div></aside>
     </main>
     <footer class="app-footer"><span>Incursa Codex Telegram</span><span>Telegram is the conversation</span></footer>
   </div>
-  <script src="/app.js"></script>
+  <script src="/app.js?v=3"></script>
 </body>
 </html>
