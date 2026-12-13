@@ -643,7 +643,8 @@ public sealed class CodexTurnExecutionCoordinatorStreamingTests
             () => $"Count={queue.Messages.Count}; messages={string.Join(" || ", queue.Messages.Select(message => $"{message.Kind}:{message.Text}"))}");
         await script.Finished.Task.WaitAsync(TimeSpan.FromSeconds(1));
 
-        Assert.False(coordinator.HasActiveTurnForThread("thread-1"));
+        // The scripted stream finishes before the coordinator clears the active turn.
+        await WaitForConditionAsync(() => !coordinator.HasActiveTurnForThread("thread-1"));
         Assert.Contains(queue.Messages, message => message.Kind == CodexOutboundMessageKind.Completion);
     }
 
