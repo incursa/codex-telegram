@@ -20,13 +20,39 @@ Use this posture unless you are intentionally demoing group or forum-topic behav
 
 This keeps the first setup path narrow: one allowed Telegram user talking to one local Codex installation.
 
-## Ownership And Manual Sync
+## Automated setup
 
-The app owns command parsing, callback behavior, and the built-in `/help` response. Guided setup can apply the app-owned command list and Telegram menu button through the Bot API, one time; it does not run a background sync. BotFather is the manual owner for description, about text, group-join setting, privacy mode, and any command/profile operation that setup skips or cannot apply. Changes in `docs/` remain recommendations that an operator must review and apply where needed.
+After creating a bot and configuring its token, run these commands as the bot service user with the same configuration and environment as the service. The Debian wrapper supplies the config path. For a portable installation, run the binary in its working directory and add `--config /path/to/appsettings.Local.json` if needed.
 
-After an explicit workspace-mode change, open the interactive menu's **Telegram and admins** section and choose **Reapply command menu and optional profile setup**. This reuses the same explicit confirmation and reports each Bot API operation separately; it does not run during ordinary startup.
+```sh
+codex-telegram --preview-telegram-profile
+codex-telegram --sync-telegram-profile
+```
 
-After changing the command list, verify it in Telegram. If the picker has not refreshed, use `/help` and the exact forms in [command-reference.md](command-reference.md); a stale picker is a discoverability issue, not evidence that a command is unsupported.
+Preview works offline without a token. Sync uses the [Telegram Bot API](https://core.telegram.org/bots/api#setmycommands) and exits without starting a second poller, binding a port or sending a chat message. It replaces the default command list for the selected workspace mode. Repository bots advertise `/repo` and omit project switching. The default settings preserve the menu button, name, description, about text and photo.
+
+To manage additional fields, merge the following example into your local settings. Use only text intended for the public bot profile.
+
+```json
+{
+  "TelegramProfile": {
+    "SyncOnStartup": true,
+    "ManageCommands": true,
+    "MenuButton": "Commands",
+    "Description": "Talk to Codex from Telegram. Access is limited to approved users.",
+    "ShortDescription": "A private Codex assistant."
+  }
+}
+```
+
+- `SyncOnStartup` is off by default. Enable it for a single pass whenever the enabled bot starts. A failed Telegram operation is reported on standard error and does not prevent polling. For command updates only, set `CODEX_TELEGRAM_TelegramProfile__SyncOnStartup=true` in the service environment.
+- Set `ManageCommands` to `false` if you maintain the default command list yourself. The sync leaves chat-specific and language-specific command lists alone.
+- `MenuButton` accepts `Keep` (default), `Commands`, or `MiniApp`. `MiniApp` sets **Open Codex** as the default [private chat menu button](https://core.telegram.org/bots/api#setchatmenubutton). It requires `TelegramMiniApp:Enabled` and a public HTTPS `TelegramMiniApp:PublicUrl`. Confirm the URL works from your phone first.
+- `Name`, `Description` and `ShortDescription` (About) accept up to 64, 512 and 120 characters respectively. Omitted or blank values keep the current settings. The CLI accepts `ProfilePhotoPath` as an absolute path to an approved image. Startup skips photos to avoid repeated uploads.
+- Preview lists managed fields without printing their contents. Sync reports each operation independently. Exit code 0 means success, 1 indicates an API failure or timeout, and 2 indicates invalid configuration. A failed operation does not undo other successful writes. Correct the setting and rerun sync.
+- Turning off startup sync stops future writes. Restore previous public settings explicitly if needed. Use BotFather for creating the bot, managing its token, privacy settings and group membership policy.
+
+The interactive wizard also supports a one-time setup under **Telegram and admins** → **Reapply command menu and optional profile setup**. After changing workspace mode, repeat setup or run sync. Use `/help all` while the picker refreshes.
 
 ## Create The Bot
 
@@ -101,10 +127,14 @@ help - Show supported commands
 home - Show the bot home and active session
 whoami - Show Telegram user, chat, and topic IDs
 trust - Trust the current group or forum chat
+setup - Configure private local bot settings
 doctor - Diagnose authorization, routing, project, session, and queue state
 projects - List known local projects
 project - Select, add, or show the current project
 new - Create and select a Codex session
+task - Create or inspect an isolated task workspace
+pair - Approve or revoke a read-only browser session
+worker - Inspect or drain this Codex worker
 resume - Resume a Codex session
 sessions - List active and managed sessions
 use - Select an existing session
@@ -115,6 +145,7 @@ queue - View, edit, send, or delete queued prompts
 status - Show session status and compact usage
 stop - Stop the active or selected session
 topic - Manage forum-topic sessions
+handoff - Emit a bounded task and review handoff
 ```
 
 For a repository-mode bot, replace `projects` and `project` with:
@@ -124,7 +155,7 @@ repo - Show repository status and guidance
 ```
 
 Advanced commands such as `/model`, `/thinking`, `/goal`, `/tail`, `/usage`,
-`/debug`, `/handoff`, `/outbound`, `/output`, `/task`, `/topics`, and `/restart` remain supported as slash
+`/debug`, `/outbound`, `/output`, `/topics`, and `/restart` remain supported as slash
 commands even when they are omitted from the compact picker.
 
 `/output mode balanced` is the middle-ground presentation choice for concise

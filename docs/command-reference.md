@@ -28,7 +28,7 @@ Use [README.md](../README.md) for first setup and [usage.md](usage.md) for day-t
 
 `CodexTelegram:Mode=GeneralPurpose` keeps the project catalog and `/projects`/`/project` selectors. `CodexTelegram:Mode=Repository` binds new sessions to `CodexTelegram:RepositoryRoot`, identifies the bot with `RepositoryDisplayLabel`, and removes project switching from the common menu. In repository mode use `/home` to see the bound repository and `/repo` for a concise branch, working-tree, and guidance-file summary.
 
-Use `/help all` for commands outside the compact Telegram picker. After changing mode, use the interactive menu's Telegram repair action to reapply the mode-aware picker explicitly.
+Use `/help all` for commands outside the compact Telegram picker. After changing mode, [sync the picker](botfather.md#automated-setup) or use the interactive Telegram repair action.
 
 ## Quick Workflow
 

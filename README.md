@@ -564,7 +564,7 @@ The `docs/` tree is source-authored documentation.
 
 The docs sync workflow uses `docs.site.json` and `.github/workflows/sync-docs.yml` to mirror that tree into `incursa-docs/src/content/docs/open-source/codex-telegram/`. Edit the source files in this repository, not the mirrored copies in `incursa-docs`.
 
-The app owns command parsing and built-in `/help`. During guided setup it can optionally apply the app-owned command list and Telegram menu button through the Bot API; this is a one-time setup action, not background synchronization. BotFather remains the manual owner for description/about text, group-join setting, privacy setting, and any command/profile operation the setup pass skips or cannot apply. Use `/help` or the command reference if Telegram's picker is stale or unavailable.
+Run `codex-telegram --preview-telegram-profile` to see the command picker for your workspace mode. Use `--sync-telegram-profile` to apply it once or enable `TelegramProfile:SyncOnStartup` to refresh it on service starts. See [automated BotFather setup](docs/botfather.md#automated-setup) for optional menu and profile values.
 
 ## Known Gaps
 

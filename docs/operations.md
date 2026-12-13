@@ -180,7 +180,7 @@ For groups and forum topics:
 3. Keep Telegram privacy mode enabled unless ordinary group-root text should route to Codex.
 4. Grant topic-management rights only if `/topic new` is part of the supported workflow.
 
-The app owns runtime commands and `/help`. Guided setup can apply the app-owned command list and menu button through the Bot API, but there is no background profile/command synchronization. Apply [botfather.md](botfather.md) manually for profile text, privacy/group settings, or skipped/failed operations, and retain slash commands as the fallback when Telegram's picker is stale.
+Use [automated setup](botfather.md#automated-setup) to refresh Telegram commands on deployment. Run `--preview-telegram-profile` followed by `--sync-telegram-profile`, or opt into one pass per service start. Check the per-operation results in service logs.
 
 Group and forum messages require both an allowed user and a trusted chat.
 

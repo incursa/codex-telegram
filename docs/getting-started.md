@@ -228,7 +228,7 @@ Treat the wizard's ending message as an outcome, not as proof that every integra
 | Automatic user capture timed out or was skipped | No qualifying private setup message was observed. | Enter the numeric ID manually, or run `/whoami` as the documented fallback while the allowlist is empty. |
 | Cancelled or unable to write settings | No usable setup file was produced. | Correct the path/permissions and rerun the wizard. |
 
-The wizard can optionally apply the app-owned command list, menu button, and operator-approved profile text through the Bot API. This is a one-time setup action, not background synchronization. Group-join setting, privacy mode, and any skipped or failed operation remain manual BotFather work; use [botfather.md](botfather.md).
+The wizard can apply Telegram commands and approved profile fields once. For unattended installs, see [automated setup](botfather.md#automated-setup). Use BotFather for bot creation, group join and privacy settings.
 
 ### 3. User secrets
 

@@ -113,9 +113,109 @@ public sealed class TelegramProfileSetupTests
         Assert.DoesNotContain("C:\\private", photo.BotFatherFallback);
     }
 
+    [Fact]
+    public async Task PreviewIsOfflineAndModeAwareEvenWithoutAToken()
+    {
+        var client = new FakeProfileClient();
+        var sync = CreateSync(client, new(), new(), mode: CodexTelegramMode.Repository);
+        using var output = new StringWriter();
+        Assert.Equal(0, await sync.RunAsync(TelegramProfileAction.Preview, output, CancellationToken.None));
+        Assert.Contains("/drafts", output.ToString());
+        Assert.Contains("/repo", output.ToString());
+        Assert.DoesNotContain("/projects", output.ToString());
+        Assert.Empty(client.Operations);
+        Assert.Equal(2, await sync.RunAsync(TelegramProfileAction.Apply, output, CancellationToken.None));
+        Assert.Empty(client.Operations);
+    }
+
+    [Fact]
+    public async Task StartupSyncRequiresBothEnabledBotAndExplicitOptIn()
+    {
+        foreach (bool enabled in new[] { false, true })
+        {
+            foreach (bool optedIn in new[] { false, true })
+            {
+                var client = new FakeProfileClient();
+                using var sync = CreateSync(client, new() { SyncOnStartup = optedIn },
+                    new() { Enabled = enabled, Token = "123456:test-token" });
+                await sync.StartAsync(CancellationToken.None);
+                await sync.ExecuteTask!;
+                if (enabled && optedIn)
+                {
+                    Assert.Equal(["setMyCommands"], client.Operations);
+                }
+                else
+                {
+                    Assert.Empty(client.Operations);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task InvalidMiniAppOrProfileTextPreventsPartialUpdates()
+    {
+        var client = new FakeProfileClient();
+        var settings = new TelegramProfileOptions { MenuButton = TelegramMenuChoice.MiniApp };
+        var miniApp = new TelegramMiniAppOptions { Enabled = true, PublicUrl = "http://example.com" };
+        using var sync = CreateSync(client, settings, new() { Token = "123456:test-token" }, miniApp);
+        Assert.Equal(2, await sync.RunAsync(TelegramProfileAction.Apply, TextWriter.Null, CancellationToken.None));
+        miniApp.PublicUrl = "https://example.com/app";
+        settings.ShortDescription = new string('a', 121);
+        Assert.Equal(2, await sync.RunAsync(TelegramProfileAction.Apply, TextWriter.Null, CancellationToken.None));
+        Assert.Empty(client.Operations);
+        settings.ShortDescription = "Private assistant";
+        settings.ManageCommands = false;
+        Assert.Equal(0, await sync.RunAsync(TelegramProfileAction.Apply, TextWriter.Null, CancellationToken.None));
+        Assert.Equal(["setChatMenuButton", "setMyShortDescription"], client.Operations);
+        Assert.Equal(miniApp.PublicUrl, Assert.IsType<MenuButtonWebApp>(client.Menu).WebApp.Url);
+    }
+
+    [Fact]
+    public async Task ProfileSyncReportsPartialFailureWithoutEchoingRawTelegramErrors()
+    {
+        var client = new FakeProfileClient
+        {
+            FailureOperation = "setMyCommands",
+            Failure = new InvalidOperationException("123456:test-token and private path"),
+        };
+        var settings = new TelegramProfileOptions { Name = "Example", Description = "Sample", MenuButton = TelegramMenuChoice.Commands };
+        using var sync = CreateSync(client, settings, new() { Token = "123456:test-token" });
+        using var output = new StringWriter();
+        Assert.Equal(1, await sync.RunAsync(TelegramProfileAction.Apply, output, CancellationToken.None));
+        Assert.Equal(["setMyCommands", "setChatMenuButton", "setMyName", "setMyDescription"], client.Operations);
+        Assert.IsType<MenuButtonCommands>(client.Menu);
+        Assert.Contains("setMyCommands: Failed", output.ToString());
+        Assert.DoesNotContain("test-token", output.ToString());
+        Assert.DoesNotContain("private path", output.ToString());
+    }
+
+    [Fact]
+    public void ProfileCommandsDoNotStartTheHostOrSwallowConfigOptions()
+    {
+        var preview = ApplicationCommandLine.Parse(["--preview-telegram-profile", "--config", "settings.json", "--TelegramProfile:MenuButton=Keep"]);
+        Assert.Equal(TelegramProfileAction.Preview, preview.ProfileAction);
+        Assert.Equal("settings.json", preview.ConfigPath);
+        Assert.Equal(["--TelegramProfile:MenuButton=Keep"], preview.ConfigurationArgs);
+        Assert.Equal(TelegramProfileAction.Apply, ApplicationCommandLine.Parse(["--sync-telegram-profile"]).ProfileAction);
+        Assert.Throws<ArgumentException>(() => ApplicationCommandLine.Parse(["--sync-telegram-profile", "--preview-telegram-profile"]));
+        Assert.Throws<ArgumentException>(() => ApplicationCommandLine.Parse(["--run", "--sync-telegram-profile"]));
+        Assert.Throws<ArgumentException>(() => ApplicationCommandLine.Parse(["--menu", "--preview-telegram-profile"]));
+    }
+
+    private static TelegramProfileSync CreateSync(FakeProfileClient client, TelegramProfileOptions settings, TelegramBotOptions bot,
+        TelegramMiniAppOptions? miniApp = null, CodexTelegramMode mode = CodexTelegramMode.GeneralPurpose)
+        => new(client,
+            Microsoft.Extensions.Options.Options.Create(settings),
+            Microsoft.Extensions.Options.Options.Create(bot),
+            Microsoft.Extensions.Options.Options.Create(new CodexTelegramOptions { Mode = mode }),
+            Microsoft.Extensions.Options.Options.Create(miniApp ?? new TelegramMiniAppOptions()));
+
     private sealed class FakeProfileClient : ITelegramProfileSetupClient
     {
         public List<string> Operations { get; } = [];
+
+        public MenuButton? Menu { get; private set; }
 
         public Exception? Failure { get; init; }
 
@@ -125,7 +225,10 @@ public sealed class TelegramProfileSetupTests
             => RunAsync("setMyCommands");
 
         public Task SetChatMenuButtonAsync(string token, long? chatId, MenuButton menuButton, CancellationToken cancellationToken)
-            => RunAsync("setChatMenuButton");
+        {
+            Menu = menuButton;
+            return RunAsync("setChatMenuButton");
+        }
 
         public Task SetMyNameAsync(string token, string name, string? languageCode, CancellationToken cancellationToken)
             => RunAsync("setMyName");

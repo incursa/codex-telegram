@@ -97,6 +97,11 @@ builder.Services.AddOptions<CodexTelegramOptions>()
 builder.Services.AddSingleton<IValidateOptions<CodexTelegramOptions>, CodexTelegramOptionsValidator>();
 builder.Services.AddOptions<TelegramBotOptions>()
     .Bind(builder.Configuration.GetSection("TelegramBot"));
+builder.Services.AddOptions<TelegramProfileOptions>()
+    .Bind(builder.Configuration.GetSection("TelegramProfile"));
+builder.Services.AddSingleton<ITelegramProfileSetupClient>(_ => new TelegramSetupClient());
+builder.Services.AddSingleton<TelegramProfileSync>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<TelegramProfileSync>());
 builder.Services.AddOptions<TelegramInputOptions>()
     .Bind(builder.Configuration.GetSection("TelegramInput"));
 builder.Services.AddOptions<TelegramDebugTraceOptions>()
@@ -439,6 +444,16 @@ try
 {
     app = builder.Build();
     _ = app.Services.GetRequiredService<IOptions<CodexTelegramOptions>>().Value;
+    if (commandLine.ProfileAction != TelegramProfileAction.None)
+    {
+        await using (app)
+        {
+            Environment.ExitCode = await app.Services.GetRequiredService<TelegramProfileSync>()
+                .RunAsync(commandLine.ProfileAction, Console.Out, CancellationToken.None);
+        }
+
+        return;
+    }
 }
 catch (OptionsValidationException exception)
 {
@@ -542,7 +557,8 @@ static bool ShouldRunInteractiveMenu(ApplicationCommandLine commandLine)
         return true;
     }
 
-    return !commandLine.RunDirectly
+    return commandLine.ProfileAction == TelegramProfileAction.None
+        && !commandLine.RunDirectly
         && !Console.IsInputRedirected
         && !Console.IsOutputRedirected;
 }
@@ -573,12 +589,15 @@ internal sealed record ApplicationCommandLine(
     bool ShowHelp,
     string[] ConfigurationArgs)
 {
+    public TelegramProfileAction ProfileAction { get; init; }
+
     public string? ConfigPath { get; init; }
 
     public string? ConfigurationPath => ConfigPath;
 
     public static ApplicationCommandLine Parse(string[] args)
     {
+        TelegramProfileAction profileAction = TelegramProfileAction.None;
         bool runDirectly = false;
         bool showMenu = false;
         bool showHelp = false;
@@ -588,6 +607,17 @@ internal sealed record ApplicationCommandLine(
         for (int index = 0; index < args.Length; index++)
         {
             string arg = args[index];
+            if (Is(arg, "--sync-telegram-profile") || Is(arg, "--preview-telegram-profile"))
+            {
+                if (profileAction != TelegramProfileAction.None)
+                {
+                    throw new ArgumentException("Choose only one Telegram profile action.");
+                }
+
+                profileAction = Is(arg, "--sync-telegram-profile") ? TelegramProfileAction.Apply : TelegramProfileAction.Preview;
+                continue;
+            }
+
             if (Is(arg, "--run"))
             {
                 runDirectly = true;
@@ -632,8 +662,14 @@ internal sealed record ApplicationCommandLine(
             configurationArgs.Add(arg);
         }
 
+        if (profileAction != TelegramProfileAction.None && (showMenu || runDirectly))
+        {
+            throw new ArgumentException("Run a Telegram profile action separately from --run or --menu.");
+        }
+
         return new ApplicationCommandLine(runDirectly, showMenu, showHelp, configurationArgs.ToArray())
         {
+            ProfileAction = profileAction,
             ConfigPath = configPath,
         };
     }

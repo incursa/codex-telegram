@@ -130,3 +130,10 @@ The following are proposed checks, not recorded results. Configure `TelegramOutp
 4. Run group/forum checks only if the release notes claim group/forum support.
 5. Record any skipped manual checks with the reason.
 6. Do not publish a release if token, allowlist, path, or restart behavior is unclear.
+
+## Telegram profile automation
+
+1. With a disposable bot, run `--preview-telegram-profile` offline for each workspace mode. Verify `/drafts` appears and only repository mode advertises `/repo`.
+2. Keep a custom display name and menu. Run `--sync-telegram-profile` twice with defaults and check the picker, name and menu. Confirm the running poller is unaffected.
+3. Configure an explicit public description and Mini App button. Check that an invalid URL fails before any write. Correct the URL and verify the button opens the configured Mini App.
+4. Enable `SyncOnStartup` and restart. Check operation statuses, then disable sync and verify another restart leaves the profile untouched.

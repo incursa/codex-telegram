@@ -136,7 +136,7 @@ Button behavior:
 
 The `Rate limits` line is compact by design. Use `/usage` for full details and setup errors.
 
-If a button is unavailable or Telegram shows an old menu, use the slash command equivalent. The app owns callback and command behavior and can apply its command list/menu button during guided setup; there is no background sync. Use BotFather manually for profile text, privacy/group settings, or any setup operation reported as skipped or failed.
+If Telegram shows an old menu, use the slash command and review [automatic command and menu updates](botfather.md#automated-setup). The wizard also offers a one-time setup.
 
 Manual equivalent:
 

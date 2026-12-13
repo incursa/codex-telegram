@@ -175,6 +175,8 @@ internal static class InteractiveBootstrapMenu
         Console.WriteLine("  Incursa.Codex.Telegram            Open the bootstrap/admin menu.");
         Console.WriteLine("  Incursa.Codex.Telegram --run      Start directly with no console logging.");
         Console.WriteLine("  Incursa.Codex.Telegram --menu     Force the bootstrap/admin menu.");
+        Console.WriteLine("  Incursa.Codex.Telegram --preview-telegram-profile  Show managed settings offline.");
+        Console.WriteLine("  Incursa.Codex.Telegram --sync-telegram-profile     Apply managed settings once and exit.");
         Console.WriteLine("  Incursa.Codex.Telegram --help     Show this help.");
         Console.WriteLine();
         Console.WriteLine($"The menu writes {LocalSettingsStore.FileName} in the app folder by default.");

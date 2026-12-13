@@ -87,7 +87,7 @@ Scope rules are deliberately cumulative:
 | Trusted group root | Allowlisted user plus trusted/allowlisted chat | Mention/reply or `/send` when privacy mode hides ordinary text. |
 | Forum topic | All group-root requirements plus a forum-enabled supergroup and topic permissions | `/topic current`, `/topics`, or `/send`; fix trust/permissions before treating silence as a Codex failure. |
 
-The app owns command parsing and `/help`. Guided setup can apply the app-owned command list and menu button through the Bot API, but it does not maintain a background sync. BotFather remains the manual path for profile text, group/privacy settings, and skipped or failed setup operations. If the picker is stale, use the manual command forms in [command-reference.md](command-reference.md).
+Use `/help all` and the [command reference](command-reference.md) if the picker is stale. Operators can [sync the Telegram picker and profile](botfather.md#automated-setup) during deployment.
 
 ## Sending Work
 
