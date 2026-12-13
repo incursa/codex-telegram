@@ -2,7 +2,7 @@
 
 Incursa Codex Telegram lets you talk to a local Codex CLI session from a private Telegram chat. It runs on your own machine, stores state locally, and only accepts messages from allowlisted Telegram users.
 
-Use it when you want to start, steer, and inspect Codex work from your phone without exposing your whole machine to Telegram users.
+Start a task from your phone, follow its progress, and steer the same session with a reply. The bot uses [Incursa.OpenAI.Codex](https://github.com/incursa/codex-dotnet), a .NET client for the local Codex CLI, to start and resume threads.
 
 An optional, disabled-by-default Telegram Mini App companion provides the current Telegram conversation's Codex session control panel: live status, session name, goal, model/thinking settings, account quota sparklines, and shared instructions. It adapts to Telegram's compact, full-height, and true fullscreen webviews, including viewport and safe-area changes when the app is minimized or reopened. Chat remains the conversation and approval surface; see [getting started](docs/getting-started.md#optional-telegram-mini-app-preview) before exposing the Mini App through an HTTPS URL.
 
@@ -57,6 +57,8 @@ Keep these out of version control:
 The app does not own or synchronize Codex authentication. Codex authentication belongs to the local Codex installation and the OS/user context that runs it. For separate bot instances, use separate OS identities or Codex-supported per-instance auth homes when you need auth isolation; never copy auth files into a repository or Telegram settings file. Verify each instance by running its configured `codex` executable in the same account/context before starting the bot.
 
 ## Repository Layout
+
+The [runtime adapter](src/Incursa.Codex.Telegram/Services/CodexRuntimeClient.cs) connects the bot to the [Codex .NET client](https://www.nuget.org/packages/Incursa.OpenAI.Codex/). For an example of how the bot manages threads across messages, see [CodexGateway](src/Incursa.Codex.Telegram/Services/CodexGateway.cs).
 
 The main folders and files are:
 
