@@ -3,6 +3,7 @@ param(
         eventName = $env:GITHUB_EVENT_NAME
         repository = $env:GITHUB_REPOSITORY
         repositoryId = $env:GITHUB_REPOSITORY_ID
+        owner = $env:GITHUB_REPOSITORY_OWNER
         ownerId = $env:GITHUB_REPOSITORY_OWNER_ID
         ref = $env:GITHUB_REF
         protected = $env:GITHUB_REF_PROTECTED
@@ -28,7 +29,7 @@ if ($Source.eventName -cne 'push' -or $Source.ref -cne $ref -or $Source.payload.
     throw 'Release requests require the original workflow and the first push run on protected main.'
 }
 
-if ($Source.repository -cne $repository -or $Source.repositoryId -cne '1227759639' -or $Source.ownerId -cne '248544364' -or
+if ($Source.repository -cne $repository -or $Source.repositoryId -cne '1227759639' -or $Source.owner -cne 'incursa' -or $Source.ownerId -cne '248544364' -or
     $eventRepository.full_name -cne $repository -or $eventRepository.id -ne 1227759639 -or $eventRepository.owner.id -ne 248544364 -or
     $eventRepository.default_branch -cne 'main' -or $eventRepository.visibility -cne 'public' -or
     $eventRepository.private -isnot [bool] -or $eventRepository.private -or

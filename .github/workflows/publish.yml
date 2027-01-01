@@ -12,11 +12,15 @@ jobs:
   version:
     name: Select release version
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected &&
-      github.run_attempt == '1' && github.event.deleted == false &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.ref == github.ref &&
+      toJSON(github.ref_protected) == 'true' && github.run_attempt == '1' &&
+      toJSON(github.event.deleted) == 'false' && github.sha != '' &&
       github.repository == 'incursa/codex-telegram' && github.repository_id == '1227759639' &&
-      github.repository_owner_id == '248544364' && github.event.repository.fork == false &&
-      github.event.repository.private == false && github.event.repository.visibility == 'public' &&
+      github.repository_owner == 'incursa' && github.repository_owner_id == '248544364' &&
+      github.event.repository.full_name == 'incursa/codex-telegram' && github.event.repository.default_branch == 'main' &&
+      toJSON(github.event.repository.id) == '1227759639' && toJSON(github.event.repository.owner.id) == '248544364' &&
+      toJSON(github.event.repository.fork) == 'false' && toJSON(github.event.repository.private) == 'false' &&
+      github.event.repository.visibility == 'public' &&
       github.workflow_ref == 'incursa/codex-telegram/.github/workflows/publish.yml@refs/heads/main' &&
       github.workflow_sha == github.sha && github.event.after == github.sha
     runs-on: ubuntu-24.04
