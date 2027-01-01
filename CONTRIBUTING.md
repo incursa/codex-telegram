@@ -120,3 +120,7 @@ Treat these as sensitive:
 5. Screenshots from non-demo repositories.
 
 If you find a security issue, follow [SECURITY.md](SECURITY.md). Do not open a public issue that includes secrets, exploit details, private transcripts, or local credential paths.
+
+## Issue and review workflow
+
+See the [contribution workflow](.github/CONTRIBUTION_WORKFLOW.md) for issue scope, branch ownership, verification and review.

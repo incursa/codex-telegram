@@ -1,0 +1,37 @@
+name: Maintenance task
+description: Scope a cleanup, test improvement or dependency change.
+title: "[Maintenance] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use a minimal example with synthetic data. Leave out credentials, personal data, internal links and private logs.
+        Report sensitive security concerns through the designated private channel.
+  - type: textarea
+    id: reason
+    attributes:
+      label: Reason for the change
+      description: Describe the maintenance problem and its impact.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and exclusions
+      description: List affected areas, dependencies and what should remain untouched.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: List testable outcomes and any compatibility requirements.
+    validations:
+      required: true
+  - type: textarea
+    id: validation
+    attributes:
+      label: Verification and rollback
+      description: Suggest checks and a way to undo the change, if known.
+    validations:
+      required: false
