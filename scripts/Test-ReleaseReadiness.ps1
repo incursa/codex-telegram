@@ -13,13 +13,20 @@ $publishOutput = Join-Path $repoRoot "artifacts\verify\release-readiness-$Runtim
 
 Push-Location $repoRoot
 try {
+    & (Join-Path $PSScriptRoot 'Test-ReleaseSource.ps1')
+    & (Join-Path $PSScriptRoot 'Test-ReleaseVersion.ps1')
     dotnet build $solutionPath -c $Configuration -m:1
+    if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE." }
     dotnet test $testProjectPath -c $Configuration --no-build --no-restore -m:1
+    if ($LASTEXITCODE -ne 0) { throw "Tests failed with exit code $LASTEXITCODE." }
     & (Join-Path $repoRoot "scripts\Test-TelegramFuzzCorpus.ps1") -Configuration $Configuration -NoRestore -NoBuild
     dotnet format $solutionPath --verify-no-changes --no-restore --include `
         "src\Incursa.Codex.Telegram" `
+        "src\Incursa.Codex.Telegram.Updater" `
         "tests\Incursa.Codex.Telegram.Tests"
+    if ($LASTEXITCODE -ne 0) { throw "Formatting failed with exit code $LASTEXITCODE." }
     dotnet list $solutionPath package --vulnerable --include-transitive
+    if ($LASTEXITCODE -ne 0) { throw "Package report failed with exit code $LASTEXITCODE." }
     & (Join-Path $repoRoot "scripts\Test-TrackedSecretScan.ps1")
 
     if (-not $SkipPublish) {

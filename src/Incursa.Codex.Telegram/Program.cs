@@ -119,7 +119,7 @@ builder.Services.PostConfigure<CodexClientOptions>(options =>
 
     options.ClientName = DefaultIfWhiteSpace(options.ClientName, "Incursa.Codex.Telegram");
     options.ClientTitle = DefaultIfWhiteSpace(options.ClientTitle, "Incursa Codex Telegram");
-    options.ClientVersion = DefaultIfWhiteSpace(options.ClientVersion, "1.0.15");
+    options.ClientVersion = DefaultIfWhiteSpace(builder.Configuration["Codex:ClientVersion"], typeof(Program).Assembly.GetName().Version?.ToString());
     options.CodexPathOverride = DefaultIfWhiteSpace(
         options.CodexPathOverride,
         DefaultIfWhiteSpace(builder.Configuration["TelegramBot:CodexExecutablePath"], Environment.GetEnvironmentVariable("CODEX_PATH")));

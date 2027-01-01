@@ -4,17 +4,56 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: read
-  attestations: write
-  id-token: write
 
 jobs:
+  version:
+    name: Select release version
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.ref == github.ref &&
+      toJSON(github.ref_protected) == 'true' && github.run_attempt == '1' &&
+      toJSON(github.event.deleted) == 'false' && github.sha != '' &&
+      github.repository == 'incursa/codex-telegram' && github.repository_id == '1227759639' &&
+      github.repository_owner == 'incursa' && github.repository_owner_id == '248544364' &&
+      github.event.repository.full_name == 'incursa/codex-telegram' && github.event.repository.default_branch == 'main' &&
+      toJSON(github.event.repository.id) == '1227759639' && toJSON(github.event.repository.owner.id) == '248544364' &&
+      toJSON(github.event.repository.fork) == 'false' && toJSON(github.event.repository.private) == 'false' &&
+      github.event.repository.visibility == 'public' &&
+      github.workflow_ref == 'incursa/codex-telegram/.github/workflows/publish.yml@refs/heads/main' &&
+      github.workflow_sha == github.sha && github.event.after == github.sha
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.select.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select a single version for all assets
+        id: select
+        shell: pwsh
+        env:
+          SOURCE_REF: ${{ github.ref }}
+        run: |
+          ./scripts/Assert-ReleaseSource.ps1
+          ./scripts/Test-ReleaseSource.ps1
+          ./scripts/Test-ReleaseVersion.ps1
+          $version = ./scripts/Get-ReleaseVersion.ps1 -SourceRef $env:SOURCE_REF
+          "version=$version" >> $env:GITHUB_OUTPUT
+
   publish:
+    needs: version
+    if: success() && github.run_attempt == '1'
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
     name: Publish (${{ matrix.asset_name }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -36,15 +75,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify source provenance
-        id: provenance
         shell: pwsh
         env:
           EXPECTED_SHA: ${{ github.sha }}
-          SOURCE_REF: ${{ github.ref }}
-          SOURCE_REF_NAME: ${{ github.ref_name }}
         run: |
+          ./scripts/Assert-ReleaseSource.ps1
           $head = (git rev-parse --verify HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($head)) {
             throw "Unable to resolve the checked-out source commit."
@@ -53,24 +91,6 @@ jobs:
           if (-not [string]::Equals($head, $env:EXPECTED_SHA, [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "Checked-out source commit $head does not match the workflow commit $env:EXPECTED_SHA."
           }
-
-          $sourceTag = ''
-          if ($env:SOURCE_REF.StartsWith('refs/tags/', [System.StringComparison]::Ordinal)) {
-            $sourceTag = $env:SOURCE_REF_NAME
-            $tagRef = "refs/tags/$($env:SOURCE_REF_NAME)"
-            $tagCommit = (git rev-list -n 1 $tagRef).Trim()
-            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tagCommit)) {
-              throw "Unable to resolve source tag $env:SOURCE_REF_NAME."
-            }
-
-            if (-not [string]::Equals($tagCommit, $env:EXPECTED_SHA, [System.StringComparison]::OrdinalIgnoreCase)) {
-              throw "Source tag $env:SOURCE_REF_NAME resolves to $tagCommit, not workflow commit $env:EXPECTED_SHA."
-            }
-          }
-
-          "source_commit=$head" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "source_ref=$env:SOURCE_REF" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "source_tag=$sourceTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Setup .NET
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v5
@@ -81,7 +101,8 @@ jobs:
         run: dotnet restore CodexTelegram.slnx
 
       - name: Build
-        run: dotnet build CodexTelegram.slnx -c Release --no-restore -m:1
+        shell: pwsh
+        run: dotnet build CodexTelegram.slnx -c Release --no-restore -m:1 -p:Version=$env:RELEASE_VERSION
 
       - name: Format
         run: dotnet format CodexTelegram.slnx --verify-no-changes --no-restore
@@ -112,7 +133,9 @@ jobs:
             -r ${{ matrix.runtime }} `
             -o $publishDir `
             /p:PublishSingleFile=true `
-            /p:SelfContained=true
+            /p:SelfContained=true `
+            /p:Version=$env:RELEASE_VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to publish the release binary.' }
 
           $binary = Get-ChildItem -Path $publishDir -File |
             Where-Object { $_.Name -in @('codex-telegram.exe', 'codex-telegram', 'Incursa.Codex.Telegram', 'Incursa.Codex.Telegram.exe') } |
@@ -192,33 +215,17 @@ jobs:
       - name: Build Debian package
         if: matrix.runtime == 'linux-x64'
         shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
-          SOURCE_VERSION: ${{ github.ref_name }}
         run: |
           $packageDirectory = Join-Path $env:RUNNER_TEMP 'codex-telegram-debian'
-          $version = ''
-          if ($env:SOURCE_REF.StartsWith('refs/tags/v', [System.StringComparison]::Ordinal)) {
-            $version = $env:SOURCE_VERSION.Substring(1)
-          }
+          ./scripts/Build-DebianPackage.ps1 -Configuration Release -Architecture amd64 -OutputDirectory $packageDirectory -Version $env:RELEASE_VERSION
+          $packagePath = Join-Path $packageDirectory "codex-telegram_$($env:RELEASE_VERSION)_amd64.deb"
+          ./scripts/Test-DebianPackage.ps1 -PackagePath $packagePath
 
-          $arguments = @(
-            '-NoProfile',
-            '-File', 'scripts/Build-DebianPackage.ps1',
-            '-Configuration', 'Release',
-            '-Architecture', 'amd64',
-            '-OutputDirectory', $packageDirectory
-          )
-          if (-not [string]::IsNullOrWhiteSpace($version)) {
-            $arguments += @('-Version', $version)
-          }
-          pwsh @arguments
-
-          $packagePath = Get-ChildItem -LiteralPath $packageDirectory -Filter '*.deb' -File | Select-Object -First 1
-          if (-not $packagePath) {
-            throw "The Debian package build did not produce a .deb."
-          }
-          pwsh -NoProfile -File scripts/Test-DebianPackage.ps1 -PackagePath $packagePath.FullName
+      - name: Attest Debian package
+        if: github.event.repository.private == false && matrix.runtime == 'linux-x64'
+        uses: actions/attest@f7c74d28b9d84cb8768d0b8ca14a4bac6ef463e6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/codex-telegram-debian/*.deb
 
       - name: Upload Debian package artifact
         if: matrix.runtime == 'linux-x64'
@@ -229,46 +236,33 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  release:
-    name: Create GitHub Release
-    needs: publish
-    if: vars.SIGNED_RELEASES_ONLY != 'true' && (startsWith(github.ref, 'refs/tags/v'))
-    runs-on: ubuntu-24.04
+  candidate:
+    name: Verify candidate for signed promotion
+    needs: [version, publish]
+    if: success() && github.run_attempt == '1'
     permissions:
-      contents: write
-
+      contents: read
+      attestations: write
+      id-token: write
+    outputs:
+      inventory_sha256: ${{ steps.inventory.outputs.sha256 }}
+    runs-on: ubuntu-24.04
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           path: ${{ runner.temp }}/release-assets
 
-      - name: Verify release provenance
+      - name: Verify assets and record candidate
+        id: inventory
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          EXPECTED_SHA: ${{ github.sha }}
-          TAG_NAME: ${{ github.ref_name }}
-        run: |
-          $tagCommit = (gh api "repos/$env:GH_REPO/commits/$env:TAG_NAME" --jq '.sha').Trim()
-          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tagCommit)) {
-            throw "Unable to resolve remote release tag $env:TAG_NAME."
-          }
-
-          if (-not [string]::Equals($tagCommit, $env:EXPECTED_SHA, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Remote release tag $env:TAG_NAME resolves to $tagCommit, not workflow commit $env:EXPECTED_SHA."
-          }
-
-      - name: Create release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
           RELEASE_DIR: ${{ runner.temp }}/release-assets
+          SOURCE_COMMIT: ${{ github.sha }}
+          SOURCE_REF: ${{ github.ref }}
         run: |
-          $version = $env:TAG_NAME.TrimStart('v')
+          $version = $env:RELEASE_VERSION
           $assets = Get-ChildItem -Path $env:RELEASE_DIR -File -Recurse |
             Sort-Object FullName |
             Select-Object -ExpandProperty FullName
@@ -291,10 +285,117 @@ jobs:
             'codex-telegram-osx-arm64-LICENSE.txt'
           ) | Sort-Object
           $actualNames = @($assets | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object)
-          $missingNames = @($expectedNames | Where-Object { $_ -notin $actualNames })
-          $unexpectedNames = @($actualNames | Where-Object { $_ -notin $expectedNames })
+          $missingNames = @($expectedNames | Where-Object { $_ -cnotin $actualNames })
+          $unexpectedNames = @($actualNames | Where-Object { $_ -cnotin $expectedNames })
           if ($missingNames.Count -gt 0 -or $unexpectedNames.Count -gt 0 -or $actualNames.Count -ne $expectedNames.Count) {
             throw "Release asset set mismatch. Missing: $($missingNames -join ', '); unexpected: $($unexpectedNames -join ', ')."
           }
 
-          gh release create $env:TAG_NAME $assets --title $version --generate-notes --repo $env:GH_REPO
+          $files = foreach ($path in $assets) {
+            $name = Split-Path -Leaf $path
+            $digest = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($name -in @('codex-telegram-win-x64.exe', 'codex-telegram-linux-x64', 'codex-telegram-osx-arm64')) {
+              $checksum = (Get-Content -LiteralPath "$path.sha256" -Raw).TrimEnd()
+              if ($checksum -cne "$digest  $name") { throw "Checksum mismatch for $name." }
+            }
+            [ordered]@{ name = $name; sha256 = $digest }
+          }
+          [ordered]@{
+            repository = $env:GITHUB_REPOSITORY
+            commit = $env:SOURCE_COMMIT
+            ref = $env:SOURCE_REF
+            runId = $env:GITHUB_RUN_ID
+            runAttempt = $env:GITHUB_RUN_ATTEMPT
+            version = $version
+            assets = $files
+          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$env:RUNNER_TEMP/release-candidate.json" -Encoding utf8
+          $digest = (Get-FileHash -LiteralPath "$env:RUNNER_TEMP/release-candidate.json" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sha256=$digest" >> $env:GITHUB_OUTPUT
+          "Checked $($files.Count) files for v$version at $env:SOURCE_COMMIT. External signing and promotion are required." >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Attest candidate inventory
+        if: github.event.repository.private == false
+        uses: actions/attest@f7c74d28b9d84cb8768d0b8ca14a4bac6ef463e6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/release-candidate.json
+
+      - name: Upload candidate inventory
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: codex-telegram-release-candidate
+          path: ${{ runner.temp }}/release-candidate.json
+          if-no-files-found: error
+          retention-days: 14
+
+  construct-telegram:
+    name: construct-telegram
+    needs: [version, candidate]
+    if: success() && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download verified release inventory
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: codex-telegram-release-candidate
+          path: ${{ runner.temp }}/inventory
+      - name: Download Windows artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: codex-telegram-win-x64
+          path: ${{ runner.temp }}/windows
+      - name: Construct Windows signing input
+        shell: pwsh
+        env:
+          INVENTORY_SHA256: ${{ needs.candidate.outputs.inventory_sha256 }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          ./scripts/New-WindowsSigningInput.ps1 `
+            -InventoryPath "$env:RUNNER_TEMP/inventory/release-candidate.json" `
+            -InventorySha256 $env:INVENTORY_SHA256 `
+            -WindowsDirectory "$env:RUNNER_TEMP/windows" `
+            -OutputDirectory "$env:RUNNER_TEMP/signing-input" `
+            -Version $env:RELEASE_VERSION
+      - name: Upload Windows signing input
+        id: archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: candidate-telegram-${{ github.run_id }}-1
+          path: ${{ runner.temp }}/signing-input
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Attest Windows signing archive
+        uses: actions/attest@f7c74d28b9d84cb8768d0b8ca14a4bac6ef463e6 # v4
+        with:
+          subject-name: candidate-telegram-${{ github.run_id }}-1.zip
+          subject-digest: sha256:${{ steps.archive.outputs.artifact-digest }}
+      - name: Confirm current protected main
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $branch = gh api repos/incursa/codex-telegram/branches/main | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $branch.protected -ne $true -or $branch.commit.sha -cne $env:GITHUB_SHA) {
+            throw 'The candidate must still match protected main.'
+          }
+
+  request-ci-signing:
+    name: request-ci-signing
+    needs: [version, construct-telegram]
+    if: success() && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Request signing and publication approval
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          echo "Request approval to sign the Windows executable and publish v$RELEASE_VERSION from $GITHUB_SHA to GitHub Releases for $GITHUB_REPOSITORY." >> "$GITHUB_STEP_SUMMARY"

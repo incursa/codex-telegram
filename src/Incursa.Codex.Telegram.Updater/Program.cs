@@ -78,10 +78,10 @@ internal sealed class HostUpdateUpdater
     private readonly ProcessRunner _processRunner;
     private readonly HttpClient _httpClient;
 
-    public HostUpdateUpdater(UpdaterOptions options)
+    public HostUpdateUpdater(UpdaterOptions options, ProcessRunner? processRunner = null)
     {
         _options = options;
-        _processRunner = new ProcessRunner();
+        _processRunner = processRunner ?? new ProcessRunner();
         _httpClient = new HttpClient
         {
             Timeout = TimeSpan.FromSeconds(Math.Clamp(options.HealthRequestTimeoutSeconds, 1, 60)),
@@ -137,16 +137,19 @@ internal sealed class HostUpdateUpdater
 
     private async Task<int> ApplyUpdateAsync(HostUpdateRequest request, CancellationToken cancellationToken)
     {
-        string installedVersion = await GetInstalledVersionAsync(cancellationToken).ConfigureAwait(false);
+        string? installedVersion = null;
         string? rollbackPackage = null;
         string? targetVersion = null;
         try
         {
+            installedVersion = await GetInstalledVersionAsync(cancellationToken).ConfigureAwait(false);
             await RefreshAptIndexesAsync(cancellationToken).ConfigureAwait(false);
-            rollbackPackage = await CacheInstalledPackageAsync(installedVersion, cancellationToken).ConfigureAwait(false);
+            string cachedPackage = await CacheInstalledPackageAsync(installedVersion, cancellationToken).ConfigureAwait(false);
             targetVersion = await ResolveTargetVersionAsync(request.TargetVersion, cancellationToken).ConfigureAwait(false);
             string? candidatePackage = await DownloadPackageAsync(targetVersion, request.ExpectedSha256, cancellationToken).ConfigureAwait(false);
 
+            // Preflight failures must leave the running service alone.
+            rollbackPackage = cachedPackage;
             await StopServiceAsync(cancellationToken).ConfigureAwait(false);
             await InstallPackageAsync($"{_options.PackageName}={targetVersion}", allowDowngrade: true, cancellationToken).ConfigureAwait(false);
             await StartAndVerifyServiceAsync(cancellationToken).ConfigureAwait(false);
@@ -163,7 +166,7 @@ internal sealed class HostUpdateUpdater
             Console.WriteLine($"Updated {_options.PackageName} from {installedVersion} to {targetVersion}. Package: {candidatePackage ?? "APT cache"}.");
             return 0;
         }
-        catch (Exception updateException) when (updateException is not OperationCanceledException)
+        catch (Exception updateException) when (!cancellationToken.IsCancellationRequested)
         {
             Console.Error.WriteLine($"Update attempt failed: {updateException.Message}");
             if (rollbackPackage is null)
@@ -190,7 +193,7 @@ internal sealed class HostUpdateUpdater
                 Console.Error.WriteLine("The previous package was restored successfully.");
                 return 1;
             }
-            catch (Exception rollbackException) when (rollbackException is not OperationCanceledException)
+            catch (Exception rollbackException) when (!cancellationToken.IsCancellationRequested)
             {
                 Console.Error.WriteLine($"Automatic rollback failed: {rollbackException.Message}");
                 await FailAsync(request, HostUpdateStateValue.RollbackFailed, "update_and_rollback_failed", cancellationToken).ConfigureAwait(false);
@@ -202,25 +205,25 @@ internal sealed class HostUpdateUpdater
 
     private async Task<int> ApplyRollbackAsync(HostUpdateRequest request, CancellationToken cancellationToken)
     {
-        RollbackManifest manifest = await ReadAsync<RollbackManifest>(_options.RollbackManifestPath, cancellationToken).ConfigureAwait(false)
-            ?? throw new InvalidOperationException("No last-known-good package is available for rollback.");
-        if (!File.Exists(manifest.PackagePath))
-        {
-            await FailAsync(request, HostUpdateStateValue.RollbackFailed, "rollback_package_missing", cancellationToken).ConfigureAwait(false);
-            DeleteRequest();
-            return 1;
-        }
-
-        string actualSha256 = await ComputeSha256Async(manifest.PackagePath, cancellationToken).ConfigureAwait(false);
-        if (!string.Equals(actualSha256, manifest.Sha256, StringComparison.OrdinalIgnoreCase))
-        {
-            await FailAsync(request, HostUpdateStateValue.RollbackFailed, "rollback_package_digest_mismatch", cancellationToken).ConfigureAwait(false);
-            DeleteRequest();
-            return 1;
-        }
-
         try
         {
+            RollbackManifest? manifest = await ReadAsync<RollbackManifest>(_options.RollbackManifestPath, cancellationToken).ConfigureAwait(false);
+            if (manifest is null || !File.Exists(manifest.PackagePath))
+            {
+                string outcome = manifest is null ? "rollback_manifest_missing" : "rollback_package_missing";
+                await FailAsync(request, HostUpdateStateValue.RollbackFailed, outcome, cancellationToken).ConfigureAwait(false);
+                DeleteRequest();
+                return 1;
+            }
+
+            string actualSha256 = await ComputeSha256Async(manifest.PackagePath, cancellationToken).ConfigureAwait(false);
+            if (!string.Equals(actualSha256, manifest.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                await FailAsync(request, HostUpdateStateValue.RollbackFailed, "rollback_package_digest_mismatch", cancellationToken).ConfigureAwait(false);
+                DeleteRequest();
+                return 1;
+            }
+
             await StopServiceAsync(cancellationToken).ConfigureAwait(false);
             await InstallPackageAsync(manifest.PackagePath, allowDowngrade: true, cancellationToken).ConfigureAwait(false);
             await StartAndVerifyServiceAsync(cancellationToken).ConfigureAwait(false);
@@ -236,7 +239,7 @@ internal sealed class HostUpdateUpdater
             Console.WriteLine($"Rolled back {_options.PackageName} to {manifest.Version}.");
             return 0;
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
             Console.Error.WriteLine($"Rollback failed: {exception.Message}");
             await FailAsync(request, HostUpdateStateValue.RollbackFailed, "rollback_failed", cancellationToken).ConfigureAwait(false);
@@ -371,6 +374,7 @@ internal sealed class HostUpdateUpdater
             return null;
         }
 
+        string architecture = await GetArchitectureAsync(cancellationToken).ConfigureAwait(false);
         foreach (string path in Directory.EnumerateFiles(cacheDirectory, "*.deb"))
         {
             ProcessResult result;
@@ -378,7 +382,7 @@ internal sealed class HostUpdateUpdater
             {
                 result = await _processRunner.RunAsync(
                     "/usr/bin/dpkg-deb",
-                    ["--field", path, "Package", "Version"],
+                    ["--show", @"--showformat=${Package}\t${Version}\t${Architecture}\n", path],
                     TimeSpan.FromSeconds(30),
                     cancellationToken).ConfigureAwait(false);
             }
@@ -393,16 +397,22 @@ internal sealed class HostUpdateUpdater
                 continue;
             }
 
-            string[] fields = result.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-            if (fields.Length >= 2
-                && string.Equals(fields[0].Trim(), _options.PackageName, StringComparison.Ordinal)
-                && string.Equals(fields[1].Trim(), version, StringComparison.Ordinal))
+            if (MatchesArchive(result.StandardOutput, _options.PackageName, version, architecture))
             {
                 return path;
             }
         }
 
         return null;
+    }
+
+    internal static bool MatchesArchive(string output, string packageName, string version, string architecture)
+    {
+        string[] fields = output.TrimEnd('\r', '\n').Split('\t');
+        return fields.Length == 3
+            && string.Equals(fields[0], packageName, StringComparison.Ordinal)
+            && string.Equals(fields[1], version, StringComparison.Ordinal)
+            && (string.Equals(fields[2], architecture, StringComparison.Ordinal) || fields[2] == "all");
     }
 
     private async Task<string> GetInstalledVersionAsync(CancellationToken cancellationToken)
@@ -650,7 +660,7 @@ internal sealed class HostUpdateUpdater
     }
 }
 
-internal sealed class ProcessRunner
+internal class ProcessRunner
 {
     public async Task<ProcessResult> RunRequiredAsync(
         string fileName,
@@ -670,7 +680,7 @@ internal sealed class ProcessRunner
         return result;
     }
 
-    public async Task<ProcessResult> RunAsync(
+    public virtual async Task<ProcessResult> RunAsync(
         string fileName,
         IReadOnlyList<string> arguments,
         TimeSpan timeout,
@@ -711,6 +721,11 @@ internal sealed class ProcessRunner
             catch (InvalidOperationException)
             {
                 // The process may have exited at the same time as the timeout.
+            }
+
+            if (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"{Path.GetFileName(fileName)} exceeded {timeout}.");
             }
 
             throw;

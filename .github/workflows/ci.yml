@@ -25,11 +25,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup .NET
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v5
         with:
           global-json-file: global.json
+
+      - name: Test release source eligibility
+        shell: pwsh
+        run: ./scripts/Test-ReleaseSource.ps1
+
+      - name: Test release version selection
+        shell: pwsh
+        run: ./scripts/Test-ReleaseVersion.ps1
 
       - name: Restore
         run: dotnet restore CodexTelegram.slnx
