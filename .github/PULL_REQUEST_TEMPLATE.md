@@ -22,3 +22,13 @@ If this changes live bot behavior, describe the private chat, group, forum topic
 - [ ] I have not included bot tokens, OpenAI keys, private transcripts, private screenshots, or local credential paths.
 - [ ] I updated documentation for setup, commands, security posture, release workflow, or day-to-day usage changes.
 - [ ] I listed reviewer notes and manual Telegram evidence where they are relevant.
+
+## Work item and verification
+
+- Work item or related issue
+- Acceptance criteria met
+- Tests run and results
+- Checks skipped and why
+- Compatibility, documentation and release impact
+
+<!-- Use a closing reference only when this change completes the issue. Keep review evidence safe to share. -->
