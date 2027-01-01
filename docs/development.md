@@ -130,11 +130,25 @@ Mutation testing is advisory and slower than the normal gate. Use the profile th
 
 Pull requests and pushes to `main` run build, format, vulnerability-report, unit-test, and fuzz-corpus validation on Windows, Linux, and macOS.
 
-Pushes to `main` build one release candidate for Windows x64, Linux x64 and macOS arm64. `scripts/Get-ReleaseVersion.ps1` selects the highest reachable stable `vMAJOR.MINOR.PATCH` tag and increments its patch by the number of first-parent commits since that tag. A new project version sets the floor for the first commit after the previous tag. Rerunning a tagged commit preserves its version. A tag build uses the tag directly. All jobs use the selected version, including assembly and file metadata and the Debian package. Run `./scripts/Test-ReleaseVersion.ps1` to check version selection.
+Only first-attempt pushes to protected `main` in the original public repository can request signing and publication. The workflow checks the repository and owner IDs, public visibility, fork status, workflow path and source commit. A pull request, tag, manual run or rerun cannot request a release. Run `./scripts/Test-ReleaseSource.ps1` to check these restrictions locally.
+
+Eligible pushes build one release candidate for Windows x64, Linux x64 and macOS arm64. `scripts/Get-ReleaseVersion.ps1` selects the highest reachable stable `vMAJOR.MINOR.PATCH` tag and increments its patch by the number of first-parent commits since that tag. A new project version sets the floor for the first commit after the previous tag. All jobs use the selected version, including assembly and file metadata and the Debian package. Run `./scripts/Test-ReleaseVersion.ps1` to check version selection.
 
 The workflow retains artifacts for 14 days. The `codex-telegram-release-candidate` artifact includes `release-candidate.json` with the source repository, commit, ref, run, attempt, version and SHA-256 digests for all 11 files. The binaries, Linux webroot, Debian package and inventory have build provenance attestations. The candidate job checks the exact asset list and recomputes each binary checksum.
 
-A separate promotion process must verify the source, candidate attestations, asset digests and required release approvals, including the live Telegram checklist. Sign and verify the platform deliverables, regenerate affected checksums, then tag the same commit and publish the signed files. Keep APT repository signing and publication separate. The producer has read-only repository contents permission. No tag, variable or manual trigger enables unsigned publication from this workflow.
+## Release verification
+
+1. Confirm that the first `Publish` run succeeded for the reviewed commit on protected `main`. Compare `release-candidate.json` with the run ID, attempt, commit, ref and selected version. The inventory describes the unsigned inputs.
+2. Check `construct-telegram`. It verifies the Windows executable against the inventory and attests `candidate-telegram-<run-id>-1.zip`. The archive contains only `codex-telegram-win-x64.exe` and `release-manifest.json`. The manifest identifies the version, source commit and unsigned executable digest.
+3. Check `request-ci-signing`. This job requests approval for Windows signing and GitHub publication. It has no repository permissions. A separate release service verifies the protected source and attestations, checks the required approvals and handles signing, tag creation and publication. Record the [live Telegram checks](manual-test-plan.md) against that release. APT repository publication is a separate operation.
+4. After publication, verify the version tag resolves to the reviewed commit. Download the assets for that tag into an empty directory. Compare signed binaries with the final release checksums, since signing changes the bytes. On Linux, set `RELEASE_KEYRING` to the absolute path of an independently verified release keyring, then run the following checks.
+
+```sh
+gpgv --keyring "$RELEASE_KEYRING" SHA256SUMS.asc SHA256SUMS
+sha256sum --check SHA256SUMS
+```
+
+Use the matching Linux binary and webroot from that tag. For Windows, also check the Authenticode signature and publisher with `Get-AuthenticodeSignature ./codex-telegram-win-x64.exe`.
 
 ## Documentation Expectations
 

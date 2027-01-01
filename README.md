@@ -540,9 +540,9 @@ These commands are local evidence only. They prove build/test/format and reposit
 
 ## Release And Versioning
 
-A merge to `main` builds a candidate for Windows x64, Linux x64 and macOS arm64. The workflow checks the three binary checksums and expected files, then attests a manifest containing the commit, version and SHA-256 digest of every asset. The Linux assets include the matching `wwwroot/` archive and Debian package. A version tag builds and checks a candidate for that same version.
+The first push run on protected `main` in the original public repository builds Windows x64, Linux x64 and macOS arm64 candidates. It checks the 11 release files, including the Debian package and Linux webroot, and records their SHA-256 digests. Pull requests and forks run ordinary CI without release permissions.
 
-Publishing requires an external signing and promotion process. The repository workflow cannot create a tag or GitHub Release, or update an APT repository. See [development](docs/development.md#github-actions) for the signing handoff.
+A successful candidate requests approval to sign and publish the same commit to GitHub Releases. Signing, tag creation and publication run outside this repository. See [release verification](docs/development.md#release-verification) for the handoff and operator checks.
 
 Before a public release, run the repo-native release gate and the live Telegram checklist:
 

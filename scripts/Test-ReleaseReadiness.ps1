@@ -13,6 +13,7 @@ $publishOutput = Join-Path $repoRoot "artifacts\verify\release-readiness-$Runtim
 
 Push-Location $repoRoot
 try {
+    & (Join-Path $PSScriptRoot 'Test-ReleaseSource.ps1')
     & (Join-Path $PSScriptRoot 'Test-ReleaseVersion.ps1')
     dotnet build $solutionPath -c $Configuration -m:1
     if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE." }
