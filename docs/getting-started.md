@@ -426,7 +426,7 @@ Example:
 .\artifacts\publish\win-x64\codex-telegram.exe --run
 ```
 
-The GitHub Actions release workflow currently publishes:
+The release workflow prepares these assets for signing and publication:
 
 1. Windows x64.
 2. Linux x64.

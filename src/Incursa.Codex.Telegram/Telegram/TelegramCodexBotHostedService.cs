@@ -118,48 +118,26 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             pollingTimeoutSeconds,
             _options.AllowedUserIds.Length);
 
-        foreach (Update bufferedUpdate in TelegramSetupUpdateBuffer.Drain(token))
-        {
-            try
-            {
-                await HandleUpdateAsync(new TelegramUpdateFileClient(client), bufferedUpdate, _sender, stoppingToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception exception)
-            {
-                _logger.LogError(exception, "Buffered Telegram setup update {UpdateId} failed.", bufferedUpdate.Id);
-            }
-        }
+        TelegramUpdateFileClient files = new(client);
+        IReadOnlyList<Update> buffered = TelegramSetupUpdateBuffer.Drain(token);
 
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
+                if (buffered.Count > 0)
+                {
+                    await ProcessBatchAsync(files, buffered, stoppingToken).ConfigureAwait(false);
+                    buffered = [];
+                }
+
                 Update[] updates = await client.GetUpdates(
                     offset: offset,
                     timeout: pollingTimeoutSeconds,
                     allowedUpdates: AllowedUpdates,
                     cancellationToken: stoppingToken).ConfigureAwait(false);
 
-                foreach (Update update in updates)
-                {
-                    offset = update.Id + 1;
-                    try
-                    {
-                        await HandleUpdateAsync(new TelegramUpdateFileClient(client), update, _sender, stoppingToken).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception exception)
-                    {
-                        _logger.LogError(exception, "Telegram update {UpdateId} failed. Polling will continue with the next update.", update.Id);
-                    }
-                }
+                offset = await ProcessBatchAsync(files, updates, stoppingToken).ConfigureAwait(false) ?? offset;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -185,34 +163,104 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
 
     }
 
+    internal async Task<int?> ProcessBatchAsync(
+        ITelegramUpdateFileClient client,
+        IReadOnlyList<Update> updates,
+        CancellationToken cancellationToken)
+    {
+        int? nextOffset = null;
+        foreach (Update update in updates)
+        {
+            // The next poll acknowledges everything below its offset. Never step past a live lease.
+            await HandleUpdateAsync(client, update, _sender, cancellationToken, polling: true).ConfigureAwait(false);
+            nextOffset = update.Id + 1;
+        }
+
+        return nextOffset;
+    }
+
     internal async Task HandleUpdateAsync(
         ITelegramUpdateFileClient client,
         Update update,
         ITelegramBotMessageSender sender,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool polling = false)
     {
-        if (!await _stateStore.TryBeginUpdateAsync(update.Id, cancellationToken).ConfigureAwait(false))
+        UpdateClaim claim = await _stateStore.ClaimUpdateAsync(update.Id, cancellationToken).ConfigureAwait(false);
+        while (polling && claim == UpdateClaim.InFlight)
         {
-            _logger.LogDebug("Ignoring replayed or concurrently processing Telegram update {UpdateId}.", update.Id);
+            await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+            claim = await _stateStore.ClaimUpdateAsync(update.Id, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (claim != UpdateClaim.Acquired)
+        {
             return;
+        }
+
+        int attempts = 0;
+        bool dispatched = false;
+        async Task MarkDispatchAsync()
+        {
+            if (!polling || dispatched)
+            {
+                return;
+            }
+
+            // Persist an uncertain outcome before an operation that can mutate state. Only a
+            // confirmed return clears it, so a lost reply or shutdown cannot repeat the command.
+            await _stateStore.CompleteUpdateAsync(update.Id, cancellationToken, attempts, failed: true).ConfigureAwait(false);
+            dispatched = true;
         }
 
         try
         {
-            await HandleUpdateCoreAsync(client, update, sender, cancellationToken).ConfigureAwait(false);
-            await _stateStore.CompleteUpdateAsync(update.Id, cancellationToken).ConfigureAwait(false);
+            while (true)
+            {
+                attempts++;
+                try
+                {
+                    await HandleUpdateCoreAsync(client, update, sender, MarkDispatchAsync, cancellationToken).ConfigureAwait(false);
+                    break;
+                }
+                catch (Exception exception) when (polling && !cancellationToken.IsCancellationRequested)
+                {
+                    if (dispatched || attempts >= 3)
+                    {
+                        _logger.LogError(
+                            "Telegram update {UpdateId} failed after {Attempts} attempts ({ErrorType}). Dispatch started: {Dispatched}. Check the session before resending.",
+                            update.Id, attempts, exception.GetType().Name, dispatched);
+                        if (!dispatched)
+                        {
+                            await _stateStore.CompleteUpdateAsync(update.Id, CancellationToken.None, attempts, failed: true).ConfigureAwait(false);
+                        }
+
+                        return;
+                    }
+
+                    _logger.LogWarning("Retrying Telegram update {UpdateId} after attempt {Attempts}.", update.Id, attempts);
+                    await Task.Delay(TimeSpan.FromSeconds(attempts), cancellationToken).ConfigureAwait(false);
+                }
+            }
         }
         catch
         {
-            await _stateStore.AbandonUpdateAsync(update.Id, CancellationToken.None).ConfigureAwait(false);
+            if (!dispatched)
+            {
+                await _stateStore.AbandonUpdateAsync(update.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+
             throw;
         }
+
+        await _stateStore.CompleteUpdateAsync(update.Id, CancellationToken.None, attempts).ConfigureAwait(false);
     }
 
     private async Task HandleUpdateCoreAsync(
         ITelegramUpdateFileClient client,
         Update update,
         ITelegramBotMessageSender sender,
+        Func<Task> markDispatchAsync,
         CancellationToken cancellationToken)
     {
         Message? message = update.Message ?? update.BusinessMessage;
@@ -256,6 +304,7 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             }
 
             await AcknowledgeMessageAsync(sender, message, cancellationToken).ConfigureAwait(false);
+            await markDispatchAsync().ConfigureAwait(false);
             await HandleAudioMessageAsync(client, message, audioMessage.FileId, sender, cancellationToken).ConfigureAwait(false);
             return;
         }
@@ -290,6 +339,11 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             }
 
             string? text = message.Text ?? message.Caption;
+            if (text is not null && _openAiCredentialSetup.IsAwaitingApiKey(GetSenderId(message), message.Chat.Id))
+            {
+                await markDispatchAsync().ConfigureAwait(false);
+            }
+
             if (text is not null
                 && await _openAiCredentialSetup.TryHandlePendingMessageAsync(
                     GetSenderId(message),
@@ -384,6 +438,7 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
                 inbound = inbound with { Attachments = attachments };
             }
 
+            await markDispatchAsync().ConfigureAwait(false);
             await _handler.HandleMessageAsync(inbound, sender, cancellationToken).ConfigureAwait(false);
             return;
         }
@@ -417,6 +472,7 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             update.Id,
             BuildCommandId(update.Id));
 
+        await markDispatchAsync().ConfigureAwait(false);
         await _handler.HandleCallbackAsync(inboundCallback, sender, cancellationToken).ConfigureAwait(false);
     }
 

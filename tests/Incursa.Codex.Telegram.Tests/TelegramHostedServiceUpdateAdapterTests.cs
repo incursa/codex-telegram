@@ -11,6 +11,80 @@ namespace Incursa.Codex.Telegram.Tests;
 public sealed class TelegramHostedServiceUpdateAdapterTests
 {
     [Fact]
+    public async Task PollBatchRetriesInOrderWithoutRepeatingCompletedMessages()
+    {
+        using Harness harness = Harness.Create();
+        harness.Sender.AcknowledgementFailures = 1;
+        Update[] batch =
+        [
+            new() { Id = 1002, Message = CreateMessage(text: "first", messageId: 41) },
+            new() { Id = 1003, Message = CreateMessage(text: "second", messageId: 42) },
+        ];
+
+        Assert.Equal(1004, await harness.Service.ProcessBatchAsync(harness.FileClient, batch, CancellationToken.None));
+        Assert.Equal(1004, await harness.Service.ProcessBatchAsync(harness.FileClient, batch, CancellationToken.None));
+        Assert.Equal(["first", "second"], harness.Handler.Messages.Select(message => message.Text));
+        Assert.Equal(3, harness.Sender.Acknowledgements.Count);
+        Assert.Equal(2, harness.Handler.AttemptedCommandIds.Count);
+        Assert.NotEqual(harness.Handler.AttemptedCommandIds[0], harness.Handler.AttemptedCommandIds[1]);
+    }
+
+    [Fact]
+    public async Task PollBatchDoesNotDispatchAgainAfterReplyFailure()
+    {
+        using Harness harness = Harness.Create();
+        harness.Handler.ReplyAfterDispatch = true;
+        harness.Sender.SendException = new IOException("reply unavailable");
+        Update[] batch = [new() { Id = 2001, Message = CreateMessage(text: "run once") }];
+
+        Assert.Equal(2002, await harness.Service.ProcessBatchAsync(harness.FileClient, batch, CancellationToken.None));
+        Assert.Equal(2002, await harness.Service.ProcessBatchAsync(harness.FileClient, batch, CancellationToken.None));
+        Assert.Single(harness.Handler.Messages);
+        Assert.Single(harness.Sender.Sent);
+        using JsonDocument state = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(harness.Temp.Path, "telegram-state.json")));
+        JsonElement receipt = state.RootElement.GetProperty("updateReceipts")[0];
+        Assert.True(receipt.GetProperty("failed").GetBoolean());
+        Assert.Equal(1, receipt.GetProperty("attemptCount").GetInt32());
+    }
+
+    [Fact]
+    public async Task PollBatchRecordsExhaustedAttemptsAndContinues()
+    {
+        using Harness harness = Harness.Create();
+        harness.Sender.AcknowledgementFailures = 3;
+        Update[] batch =
+        [
+            new() { Id = 1200, Message = CreateMessage(text: "first", messageId: 41) },
+            new() { Id = 1201, Message = CreateMessage(text: "second", messageId: 42) },
+        ];
+
+        Assert.Equal(1202, await harness.Service.ProcessBatchAsync(harness.FileClient, batch, CancellationToken.None));
+        Assert.Equal("second", Assert.Single(harness.Handler.Messages).Text);
+        using JsonDocument state = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(harness.Temp.Path, "telegram-state.json")));
+        JsonElement failed = state.RootElement.GetProperty("updateReceipts")[0];
+        Assert.True(failed.GetProperty("failed").GetBoolean());
+        Assert.Equal(3, failed.GetProperty("attemptCount").GetInt32());
+        Assert.Equal(UpdateClaim.Settled, await harness.StateStore.ClaimUpdateAsync(1200, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PollBatchCannotAcknowledgeAnotherReceiversLease()
+    {
+        using Harness harness = Harness.Create();
+        Assert.True(await harness.StateStore.TryBeginUpdateAsync(111, CancellationToken.None));
+        Update[] batch =
+        [
+            new() { Id = 111, Message = CreateMessage(text: "leased") },
+            new() { Id = 112, Message = CreateMessage(text: "next") },
+        ];
+        using CancellationTokenSource stop = new(TimeSpan.FromMilliseconds(100));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            harness.Service.ProcessBatchAsync(harness.FileClient, batch, stop.Token));
+        Assert.Empty(harness.Handler.Messages);
+        Assert.Equal(UpdateClaim.InFlight, await harness.StateStore.ClaimUpdateAsync(111, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task HandleUpdateAsync_DeduplicatesCompletedUpdateAcrossCalls()
     {
         using Harness harness = Harness.Create();
@@ -1109,6 +1183,8 @@ public sealed class TelegramHostedServiceUpdateAdapterTests
 
         public int FailuresRemaining { get; set; }
 
+        public bool ReplyAfterDispatch { get; set; }
+
         public bool AudioPathExistedDuringHandle { get; private set; }
 
         public Task HandleMessageAsync(
@@ -1129,7 +1205,9 @@ public sealed class TelegramHostedServiceUpdateAdapterTests
             }
 
             Messages.Add(message);
-            return Task.CompletedTask;
+            return ReplyAfterDispatch
+                ? sender.SendTextMessageAsync(new TelegramConversationScope(message.ChatId, message.MessageThreadId), "queued", null, cancellationToken)
+                : Task.CompletedTask;
         }
 
         public Task HandleCallbackAsync(
@@ -1220,11 +1298,19 @@ public sealed class TelegramHostedServiceUpdateAdapterTests
         public Task AnswerCallbackQueryAsync(string callbackQueryId, string? text, CancellationToken cancellationToken)
             => Task.CompletedTask;
 
+        public int AcknowledgementFailures { get; set; }
+
         public List<TelegramMessageAcknowledgement> Acknowledgements { get; } = [];
 
         public Task AcknowledgeMessageAsync(TelegramMessageAcknowledgement acknowledgement, CancellationToken cancellationToken)
         {
             Acknowledgements.Add(acknowledgement);
+            if (AcknowledgementFailures > 0)
+            {
+                AcknowledgementFailures--;
+                throw new IOException("acknowledgement failed");
+            }
+
             return Task.CompletedTask;
         }
 

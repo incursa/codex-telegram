@@ -10,9 +10,9 @@ namespace Incursa.Codex.Telegram.Telegram;
 
 internal interface ITelegramBotStateStore
 {
-    Task<bool> TryBeginUpdateAsync(long updateId, CancellationToken cancellationToken);
+    Task<UpdateClaim> ClaimUpdateAsync(long updateId, CancellationToken cancellationToken);
 
-    Task CompleteUpdateAsync(long updateId, CancellationToken cancellationToken);
+    Task CompleteUpdateAsync(long updateId, CancellationToken cancellationToken, int attempts = 1, bool failed = false);
 
     Task AbandonUpdateAsync(long updateId, CancellationToken cancellationToken);
 
@@ -124,11 +124,19 @@ internal sealed record TelegramConversationState(
     int QueuedPromptCount,
     DateTimeOffset? OldestQueuedPromptAt);
 
+internal enum UpdateClaim
+{
+    Acquired,
+    InFlight,
+    Settled,
+}
+
 internal sealed record TelegramUpdateReceipt(
     long UpdateId,
     DateTimeOffset StartedAt,
     DateTimeOffset? CompletedAt,
-    int AttemptCount);
+    int AttemptCount,
+    bool Failed = false);
 
 internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposable
 {
@@ -204,11 +212,14 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
 
     internal string DataRoot => _dataRoot;
 
-    public async Task<bool> TryBeginUpdateAsync(long updateId, CancellationToken cancellationToken)
+    internal async Task<bool> TryBeginUpdateAsync(long updateId, CancellationToken cancellationToken)
+        => await ClaimUpdateAsync(updateId, cancellationToken).ConfigureAwait(false) == UpdateClaim.Acquired;
+
+    public async Task<UpdateClaim> ClaimUpdateAsync(long updateId, CancellationToken cancellationToken)
     {
         if (updateId <= 0)
         {
-            return true;
+            return UpdateClaim.Acquired;
         }
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -223,7 +234,7 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
             {
                 if (existing.CompletedAt.HasValue || now - existing.StartedAt < UpdateReceiptLease)
                 {
-                    return false;
+                    return existing.CompletedAt.HasValue ? UpdateClaim.Settled : UpdateClaim.InFlight;
                 }
 
                 state.UpdateReceipts.Remove(existing);
@@ -232,7 +243,7 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
             state.UpdateReceipts.Add(new TelegramUpdateReceipt(updateId, now, null, (existing?.AttemptCount ?? 0) + 1));
             TrimUpdateReceipts(state);
             await SaveStateCoreAsync(state, cancellationToken).ConfigureAwait(false);
-            return true;
+            return UpdateClaim.Acquired;
         }
         finally
         {
@@ -240,7 +251,7 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
         }
     }
 
-    public async Task CompleteUpdateAsync(long updateId, CancellationToken cancellationToken)
+    public async Task CompleteUpdateAsync(long updateId, CancellationToken cancellationToken, int attempts = 1, bool failed = false)
     {
         if (updateId <= 0)
         {
@@ -253,17 +264,21 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
             TelegramBotState state = await LoadStateCoreAsync(cancellationToken).ConfigureAwait(false);
             DateTimeOffset now = _timeProvider.GetUtcNow();
             EnsureUpdateReceipts(state);
-            PruneUpdateReceipts(state, now);
             int index = state.UpdateReceipts.FindIndex(receipt => receipt.UpdateId == updateId);
             if (index < 0)
             {
-                return;
+                throw new InvalidOperationException("The Telegram receipt is no longer available.");
             }
 
             TelegramUpdateReceipt receipt = state.UpdateReceipts[index];
-            if (!receipt.CompletedAt.HasValue)
+            if (!receipt.CompletedAt.HasValue || (receipt.Failed && !failed))
             {
-                state.UpdateReceipts[index] = receipt with { CompletedAt = now };
+                state.UpdateReceipts[index] = receipt with
+                {
+                    CompletedAt = now,
+                    AttemptCount = Math.Max(receipt.AttemptCount, attempts),
+                    Failed = failed,
+                };
                 await SaveStateCoreAsync(state, cancellationToken).ConfigureAwait(false);
             }
         }

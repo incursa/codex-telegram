@@ -540,9 +540,9 @@ These commands are local evidence only. They prove build/test/format and reposit
 
 ## Release And Versioning
 
-The repository publishes self-contained release binaries through `scripts\Publish.ps1` and `.github/workflows/publish.yml`.
+A merge to `main` builds a candidate for Windows x64, Linux x64 and macOS arm64. The workflow checks the three binary checksums and expected files, then attests a manifest containing the commit, version and SHA-256 digest of every asset. The Linux assets include the matching `wwwroot/` archive and Debian package. A version tag builds and checks a candidate for that same version.
 
-Release tags that start with `v` produce GitHub Releases with Windows x64, Linux x64, and macOS arm64 assets, plus SHA-256 checksum files and a copied `LICENSE.txt`. Linux releases also include `codex-telegram-linux-x64-webroot.tar.gz`; it contains the complete published static tree rooted at `wwwroot/`, including `wwwroot/index.html`, and must be generated from the same commit as the binary.
+Publishing requires an external signing and promotion process. The repository workflow cannot create a tag or GitHub Release, or update an APT repository. See [development](docs/development.md#github-actions) for the signing handoff.
 
 Before a public release, run the repo-native release gate and the live Telegram checklist:
 

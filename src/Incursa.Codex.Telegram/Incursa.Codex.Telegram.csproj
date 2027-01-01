@@ -8,8 +8,6 @@
     <AssemblyName>Incursa.Codex.Telegram</AssemblyName>
     <RootNamespace>Incursa.Codex.Telegram</RootNamespace>
     <Version>1.0.61</Version>
-    <AssemblyVersion>1.0.61.0</AssemblyVersion>
-    <FileVersion>1.0.61.0</FileVersion>
     <UserSecretsId>incursa-codex-telegram</UserSecretsId>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained Condition="'$(RuntimeIdentifier)' != ''">true</SelfContained>
@@ -20,11 +18,11 @@
     <DebugType Condition="'$(Configuration)' == 'Release'">embedded</DebugType>
   </PropertyGroup>
 
-  <ItemGroup Condition="Exists('..\\..\\..\\codex-dotnet\\src\\Incursa.OpenAI.Codex\\Incursa.OpenAI.Codex.csproj')">
-    <ProjectReference Include="..\\..\\..\\codex-dotnet\\src\\Incursa.OpenAI.Codex\\Incursa.OpenAI.Codex.csproj" />
+  <ItemGroup Condition="'$(UseLocalCodexProject)' == 'true'">
+    <ProjectReference Include="..\..\..\codex-dotnet\src\Incursa.OpenAI.Codex\Incursa.OpenAI.Codex.csproj" />
   </ItemGroup>
 
-  <ItemGroup Condition="!Exists('..\\..\\..\\codex-dotnet\\src\\Incursa.OpenAI.Codex\\Incursa.OpenAI.Codex.csproj')">
+  <ItemGroup Condition="'$(UseLocalCodexProject)' != 'true'">
     <PackageReference Include="Incursa.OpenAI.Codex" Version="2.3.0" />
   </ItemGroup>
 

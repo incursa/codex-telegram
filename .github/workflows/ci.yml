@@ -31,6 +31,10 @@ jobs:
         with:
           global-json-file: global.json
 
+      - name: Test release version selection
+        shell: pwsh
+        run: ./scripts/Test-ReleaseVersion.ps1
+
       - name: Restore
         run: dotnet restore CodexTelegram.slnx
 

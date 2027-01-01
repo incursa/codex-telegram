@@ -20,6 +20,14 @@ if ($LASTEXITCODE -ne 0) {
     throw "dpkg-deb could not inspect $PackagePath.`n$packageInfo"
 }
 
+$metadata = & dpkg-deb --show '--showformat=${Package}\t${Version}\t${Architecture}\n' $PackagePath
+if ($LASTEXITCODE -ne 0) { throw 'Cannot query package identity.' }
+$fields = $metadata -split '\t'
+if ($fields.Count -ne 3 -or $fields[0] -cne 'codex-telegram' -or
+    (Split-Path -Leaf $PackagePath) -cne "codex-telegram_$($fields[1])_$($fields[2]).deb") {
+    throw 'The package metadata does not match the expected release filename.'
+}
+
 $requiredPaths = @(
     "./usr/lib/codex-telegram/codex-telegram",
     "./usr/lib/codex-telegram/codex-telegram-updater",

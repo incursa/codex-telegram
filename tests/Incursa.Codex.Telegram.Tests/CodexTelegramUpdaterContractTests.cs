@@ -6,6 +6,68 @@ namespace Incursa.Codex.Telegram.Tests;
 
 public sealed class CodexTelegramUpdaterContractTests
 {
+    [Theory]
+    [InlineData("codex-telegram\t1.0.61\tamd64\n", true)]
+    [InlineData("codex-telegram\t1.0.61\tall\n", true)]
+    [InlineData("codex-telegram\t1.0.61\tarm64\n", false)]
+    [InlineData("codex-telegram\t1.0.60\tamd64\n", false)]
+    [InlineData("another\t1.0.61\tamd64\n", false)]
+    [InlineData("Package: codex-telegram\nVersion: 1.0.61\n", false)]
+    public void ArchiveSelectionRequiresExactIdentity(string output, bool matches)
+        => Assert.Equal(matches, HostUpdateUpdater.MatchesArchive(output, "codex-telegram", "1.0.61", "amd64"));
+
+    [Theory]
+    [InlineData("Rollback", null, "RollbackFailed", "rollback_manifest_missing")]
+    [InlineData("Rollback", "{", "RollbackFailed", "rollback_failed")]
+    [InlineData("Update", null, "Failed", "update_failed_before_rollback")]
+    public async Task PreflightFailureRetiresRequestAndLeavesServiceRunning(
+        string action,
+        string? manifest,
+        string expectedState,
+        string expectedOutcome)
+    {
+        using TemporaryDirectory root = TemporaryDirectory.Create();
+        UpdaterOptions options = new() { DataRoot = root.Path, RollbackRoot = root.Path, StartNotificationTimeoutSeconds = 1 };
+        if (manifest is not null)
+        {
+            await File.WriteAllTextAsync(options.RollbackManifestPath, manifest);
+        }
+
+        await File.WriteAllTextAsync(options.RequestPath, $$"""
+        {
+          "schemaVersion": 1, "requestId": "request1", "action": "{{action}}",
+          "requestedAtUtc": "2026-09-18T18:00:00Z", "requestedByUserId": 42,
+          "conversationKey": "123:7", "currentVersion": "1.0.61"
+        }
+        """);
+        FailedVersionLookup commands = new();
+        HostUpdateUpdater updater = new(options, commands);
+        Assert.Equal(1, await updater.RunOnceAsync(CancellationToken.None));
+        Assert.False(File.Exists(options.RequestPath));
+        using JsonDocument state = JsonDocument.Parse(await File.ReadAllTextAsync(options.StatePath));
+        Assert.Equal("request1", state.RootElement.GetProperty("requestId").GetString());
+        Assert.Equal(expectedState, state.RootElement.GetProperty("state").GetString());
+        Assert.Equal(expectedOutcome, state.RootElement.GetProperty("outcomeCode").GetString());
+        Assert.True(state.RootElement.GetProperty("notificationPending").GetBoolean());
+        Assert.Equal(0, await updater.RunOnceAsync(CancellationToken.None));
+        Assert.Equal(action == "Update" ? new[] { "/usr/bin/dpkg-query" } : [], commands.Invocations);
+    }
+
+    private sealed class FailedVersionLookup : ProcessRunner
+    {
+        public List<string> Invocations { get; } = [];
+
+        public override Task<ProcessResult> RunAsync(
+            string fileName,
+            IReadOnlyList<string> arguments,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            Invocations.Add(fileName);
+            return Task.FromResult(new ProcessResult(1, "", "package not installed"));
+        }
+    }
+
     [Fact]
     public async Task UpdaterConfigurationDerivesTheApplicationHandoffPaths()
     {

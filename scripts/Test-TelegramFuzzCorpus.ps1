@@ -22,13 +22,16 @@ Push-Location $repoRoot
 try {
     if (-not $NoRestore) {
         dotnet restore $projectPath
+        if ($LASTEXITCODE -ne 0) { throw "Restore failed with exit code $LASTEXITCODE." }
     }
 
     if (-not $NoBuild) {
         dotnet build $projectPath -c $Configuration --no-restore
+        if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE." }
     }
 
     dotnet test $projectPath -c $Configuration --no-build --no-restore --filter "FullyQualifiedName~TelegramFuzzCorpusTests"
+    if ($LASTEXITCODE -ne 0) { throw "Corpus test failed with exit code $LASTEXITCODE." }
 }
 finally {
     Pop-Location

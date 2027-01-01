@@ -17,6 +17,8 @@ The app does not own Codex authentication. Development tests should use a dispos
 
 ## Restore, Build, And Test
 
+The default build and release workflow use the published SDK package. For local development against the adjacent `codex-dotnet` checkout, add `-p:UseLocalCodexProject=true` consistently to restore, build and test. Run a normal restore again before validating the package dependency.
+
 ```powershell
 dotnet restore CodexTelegram.slnx
 dotnet build CodexTelegram.slnx
@@ -128,9 +130,11 @@ Mutation testing is advisory and slower than the normal gate. Use the profile th
 
 Pull requests and pushes to `main` run build, format, vulnerability-report, unit-test, and fuzz-corpus validation on Windows, Linux, and macOS.
 
-Pushes to `main` also publish short-retention artifacts for Windows x64, Linux x64, and macOS arm64.
+Pushes to `main` build one release candidate for Windows x64, Linux x64 and macOS arm64. `scripts/Get-ReleaseVersion.ps1` selects the highest reachable stable `vMAJOR.MINOR.PATCH` tag and increments its patch by the number of first-parent commits since that tag. A new project version sets the floor for the first commit after the previous tag. Rerunning a tagged commit preserves its version. A tag build uses the tag directly. All jobs use the selected version, including assembly and file metadata and the Debian package. Run `./scripts/Test-ReleaseVersion.ps1` to check version selection.
 
-Tag pushes that start with `v` create a GitHub Release and upload the published artifacts with generated release notes. Linux tag builds additionally archive the published `wwwroot` directory as `codex-telegram-linux-x64-webroot.tar.gz`, build the `codex-telegram_<version>_amd64.deb` package containing the root-owned updater, attest the archive, and verify the release asset set before creation. Publishing that `.deb` into the eventual public APT feed remains a separate repository-infrastructure step.
+The workflow retains artifacts for 14 days. The `codex-telegram-release-candidate` artifact includes `release-candidate.json` with the source repository, commit, ref, run, attempt, version and SHA-256 digests for all 11 files. The binaries, Linux webroot, Debian package and inventory have build provenance attestations. The candidate job checks the exact asset list and recomputes each binary checksum.
+
+A separate promotion process must verify the source, candidate attestations, asset digests and required release approvals, including the live Telegram checklist. Sign and verify the platform deliverables, regenerate affected checksums, then tag the same commit and publish the signed files. Keep APT repository signing and publication separate. The producer has read-only repository contents permission. No tag, variable or manual trigger enables unsigned publication from this workflow.
 
 ## Documentation Expectations
 
