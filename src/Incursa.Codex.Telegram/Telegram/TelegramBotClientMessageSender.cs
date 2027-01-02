@@ -9,7 +9,7 @@ namespace Incursa.Codex.Telegram.Telegram;
 
 internal interface IFormattedTelegramBotMessageSender
 {
-    Task<int?> SendTextMessageAndGetIdAsync(TelegramConversationScope conversation, string text, IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons, CancellationToken cancellationToken, TelegramDebugMessageContext? debugContext, TelegramTextFormat textFormat);
+    Task<int?> SendTextMessageAndGetIdAsync(TelegramConversationScope conversation, string text, IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons, CancellationToken cancellationToken, TelegramDebugMessageContext? debugContext, TelegramTextFormat textFormat, bool silent = false);
 
     Task<bool> TryEditTextMessageAsync(TelegramConversationScope conversation, int messageId, string text, IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons, CancellationToken cancellationToken, TelegramDebugMessageContext? debugContext, TelegramTextFormat textFormat);
 }
@@ -24,6 +24,7 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
     private readonly ITelegramMessageContextStore _messageContextStore;
     private readonly ITelegramDebugPreambleMode _debugPreambleMode;
     private readonly ITelegramDebugTraceStore _traceStore;
+    private readonly ITelegramOutputModeState? _outputMode;
 
     public TelegramBotClientMessageSender(
         IOptions<TelegramBotOptions> options,
@@ -66,14 +67,16 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
         ILogger<TelegramBotClientMessageSender> logger,
         ITelegramMessageContextStore messageContextStore,
         ITelegramDebugPreambleMode debugPreambleMode,
-        ITelegramDebugTraceStore traceStore)
+        ITelegramDebugTraceStore traceStore,
+        ITelegramOutputModeState? outputMode = null)
         : this(
             options.Value,
             logger,
             new Lazy<ITelegramBotApiClient>(() => new TelegramBotApiClient(new TelegramBotClient(RequireToken(options.Value)))),
             messageContextStore,
             debugPreambleMode,
-            traceStore)
+            traceStore,
+            outputMode)
     {
     }
 
@@ -83,14 +86,16 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
         ITelegramBotApiClient client,
         ITelegramMessageContextStore? messageContextStore = null,
         ITelegramDebugPreambleMode? debugPreambleMode = null,
-        ITelegramDebugTraceStore? traceStore = null)
+        ITelegramDebugTraceStore? traceStore = null,
+        ITelegramOutputModeState? outputMode = null)
         : this(
             options,
             logger,
             new Lazy<ITelegramBotApiClient>(() => client),
             messageContextStore ?? NullTelegramMessageContextStore.Instance,
             debugPreambleMode ?? DisabledTelegramDebugPreambleMode.Instance,
-            traceStore ?? NullTelegramDebugTraceStore.Instance)
+            traceStore ?? NullTelegramDebugTraceStore.Instance,
+            outputMode)
     {
     }
 
@@ -100,7 +105,8 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
         Lazy<ITelegramBotApiClient> client,
         ITelegramMessageContextStore messageContextStore,
         ITelegramDebugPreambleMode debugPreambleMode,
-        ITelegramDebugTraceStore traceStore)
+        ITelegramDebugTraceStore traceStore,
+        ITelegramOutputModeState? outputMode = null)
     {
         _options = options;
         _logger = logger;
@@ -108,6 +114,7 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
         _messageContextStore = messageContextStore;
         _debugPreambleMode = debugPreambleMode;
         _traceStore = traceStore;
+        _outputMode = outputMode;
     }
 
     public async Task SendTextMessageAsync(
@@ -118,13 +125,31 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
         TelegramDebugMessageContext? debugContext = null)
         => _ = await SendTextMessageAndGetIdAsync(conversation, text, buttons, cancellationToken, debugContext, TelegramTextFormat.PlainText).ConfigureAwait(false);
 
+    // The handler uses the plain interface. Optional format arguments on the
+    // overloads below do not override its default methods or return a card ID.
+    Task<int?> ITelegramBotMessageSender.SendTextMessageAndGetIdAsync(
+        TelegramConversationScope conversation, string text, IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons,
+        CancellationToken cancellationToken, TelegramDebugMessageContext? debugContext)
+        => SendTextMessageAndGetIdAsync(conversation, text, buttons, cancellationToken, debugContext, TelegramTextFormat.PlainText);
+
+    Task<bool> ITelegramBotMessageSender.TryEditTextMessageAsync(
+        TelegramConversationScope conversation, int messageId, string text, IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons,
+        CancellationToken cancellationToken, TelegramDebugMessageContext? debugContext)
+        => TryEditTextMessageAsync(conversation, messageId, text, buttons, cancellationToken, debugContext, TelegramTextFormat.PlainText);
+
+    Task<int?> ITelegramBotMessageSender.EditTextMessageOrSendReplacementAsync(
+        TelegramConversationScope conversation, int messageId, string text, IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons,
+        CancellationToken cancellationToken, TelegramDebugMessageContext? debugContext)
+        => EditTextMessageOrSendReplacementAsync(conversation, messageId, text, buttons, cancellationToken, debugContext, TelegramTextFormat.PlainText);
+
     public async Task<int?> SendTextMessageAndGetIdAsync(
         TelegramConversationScope conversation,
         string text,
         IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons,
         CancellationToken cancellationToken,
         TelegramDebugMessageContext? debugContext = null,
-        TelegramTextFormat textFormat = TelegramTextFormat.PlainText)
+        TelegramTextFormat textFormat = TelegramTextFormat.PlainText,
+        bool silent = false)
     {
         if (!_options.Enabled)
         {
@@ -133,7 +158,7 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
 
         try
         {
-            return await SendMessageReturningIdAsync(conversation, text, buttons, cancellationToken, debugContext, textFormat).ConfigureAwait(false);
+            return await SendMessageReturningIdAsync(conversation, text, buttons, cancellationToken, debugContext, textFormat, silent).ConfigureAwait(false);
         }
         catch (ApiRequestException exception) when (conversation.MessageThreadId is not null && IsThreadReplyFailure(exception))
         {
@@ -158,9 +183,6 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
             return null;
         }
     }
-
-    Task<int?> IFormattedTelegramBotMessageSender.SendTextMessageAndGetIdAsync(TelegramConversationScope conversation, string text, IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons, CancellationToken cancellationToken, TelegramDebugMessageContext? debugContext, TelegramTextFormat textFormat)
-        => SendTextMessageAndGetIdAsync(conversation, text, buttons, cancellationToken, debugContext, textFormat);
 
     async Task IOutboundTelegramMessageSender.SendTextMessageAsync(
         TelegramConversationScope conversation,
@@ -563,7 +585,7 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
                 acknowledgement.MessageId,
                 TelegramMessageReactionKind.Accepted),
             cancellationToken).ConfigureAwait(false);
-        if (!reactionSent)
+        if (!reactionSent && _outputMode?.CurrentMode != TelegramOutputPresentationMode.FinalOnly)
         {
             // Reactions are optional Telegram capabilities and can be rejected by chat
             // permissions. Preserve a visible acknowledgement so the operator does not have
@@ -668,11 +690,14 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
                 error: null,
                 metadata: new Dictionary<string, string> { ["activity"] = TelegramChatActivity.Typing.ToString() },
                 cancellationToken: cancellationToken).ConfigureAwait(false);
+            // A best-effort indicator mustn't hold up dispatch or the next heartbeat.
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(2));
             await _client.Value.SendChatActionAsync(
                 conversation.ChatId,
                 conversation.MessageThreadId,
                 TelegramChatActivity.Typing,
-                cancellationToken).ConfigureAwait(false);
+                deadline.Token).ConfigureAwait(false);
             await RecordTelegramApiTraceAsync(
                 traceId,
                 conversation,
@@ -893,7 +918,8 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
         IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons,
         CancellationToken cancellationToken,
         TelegramDebugMessageContext? debugContext,
-        TelegramTextFormat textFormat = TelegramTextFormat.PlainText)
+        TelegramTextFormat textFormat = TelegramTextFormat.PlainText,
+        bool silent = false)
     {
         TelegramTextFormat effectiveFormat = ResolveEffectiveTextFormat(textFormat);
         string sendText = TelegramTextFormatter.Format(ApplyDebugPreamble(conversation, text, debugContext), effectiveFormat);
@@ -914,9 +940,9 @@ internal sealed class TelegramBotClientMessageSender : ITelegramBotMessageSender
         int messageId;
         try
         {
-            if (effectiveFormat != TelegramTextFormat.PlainText && _client.Value is IFormattedTelegramBotApiClient formattedClient)
+            if ((silent || effectiveFormat != TelegramTextFormat.PlainText) && _client.Value is IFormattedTelegramBotApiClient formattedClient)
             {
-                messageId = await formattedClient.SendMessageAsync(conversation.ChatId, sendText, effectiveFormat, ToInlineKeyboardMarkup(buttons), conversation.MessageThreadId, cancellationToken).ConfigureAwait(false);
+                messageId = await formattedClient.SendMessageAsync(conversation.ChatId, sendText, effectiveFormat, ToInlineKeyboardMarkup(buttons), conversation.MessageThreadId, cancellationToken, silent).ConfigureAwait(false);
             }
             else
             {
@@ -1169,7 +1195,7 @@ internal interface ITelegramBotApiClient
 
 internal interface IFormattedTelegramBotApiClient
 {
-    Task<int> SendMessageAsync(long chatId, string text, TelegramTextFormat textFormat, InlineKeyboardMarkup? replyMarkup, int? messageThreadId, CancellationToken cancellationToken);
+    Task<int> SendMessageAsync(long chatId, string text, TelegramTextFormat textFormat, InlineKeyboardMarkup? replyMarkup, int? messageThreadId, CancellationToken cancellationToken, bool silent = false);
 
     Task EditMessageTextAsync(long chatId, int messageId, string text, TelegramTextFormat textFormat, InlineKeyboardMarkup? replyMarkup, CancellationToken cancellationToken);
 }
@@ -1207,12 +1233,13 @@ internal sealed class TelegramBotApiClient : ITelegramBotApiClient, IFormattedTe
         return message.MessageId;
     }
 
-    public async Task<int> SendMessageAsync(long chatId, string text, TelegramTextFormat textFormat, InlineKeyboardMarkup? replyMarkup, int? messageThreadId, CancellationToken cancellationToken)
+    public async Task<int> SendMessageAsync(long chatId, string text, TelegramTextFormat textFormat, InlineKeyboardMarkup? replyMarkup, int? messageThreadId, CancellationToken cancellationToken, bool silent = false)
     {
         global::Telegram.Bot.Types.Message message = await _client.SendMessage(
             chatId,
             text,
             parseMode: TelegramTextFormatter.ToParseMode(textFormat),
+            disableNotification: silent,
             replyMarkup: replyMarkup,
             messageThreadId: messageThreadId,
             cancellationToken: cancellationToken).ConfigureAwait(false);

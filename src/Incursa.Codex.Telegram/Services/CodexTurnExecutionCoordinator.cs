@@ -334,6 +334,8 @@ internal sealed class CodexTurnExecutionCoordinator
         using CancellationTokenSource streamCancellation = CancellationTokenSource.CreateLinkedTokenSource(
             _applicationLifetime.ApplicationStopping,
             _shutdownCancellation.Token);
+        using var progress = CancellationTokenSource.CreateLinkedTokenSource(streamCancellation.Token);
+        Task monitoring = _telegramTurnOutputRelay.MonitorProgressAsync(state.ThreadId, state.TurnId, _timeProvider, progress.Token);
         try
         {
             await using ObservableTimelineSubscription subscription = ObservableTimelineSubscription.Subscribe(
@@ -356,6 +358,10 @@ internal sealed class CodexTurnExecutionCoordinator
                     }
 
                     CodexTimelineEntryVm streamEntry = enumerator.Current;
+                    if (IsFinalResponse(streamEntry) || IsTerminalTurnEvent(streamEntry))
+                    {
+                        progress.Cancel();
+                    }
                     CapacityRetryResult capacityRetryResult = await TryHandleCapacityRetryAsync(state, streamEntry, streamCancellation.Token).ConfigureAwait(false);
                     if (capacityRetryResult == CapacityRetryResult.Scheduled)
                     {
@@ -523,6 +529,8 @@ internal sealed class CodexTurnExecutionCoordinator
 
         finally
         {
+            progress.Cancel();
+            await monitoring.ConfigureAwait(false);
             terminalHoldCancellation?.Cancel();
             terminalHoldCancellation?.Dispose();
 
@@ -1183,7 +1191,7 @@ internal sealed class CodexTurnExecutionCoordinator
             new Dictionary<string, string?>
             {
                 ["exceptionType"] = exception.GetType().Name,
-                ["message"] = exception.Message,
+                ["message"] = CodexTextFormatting.RuntimeError(exception.Message),
             },
             false);
 
@@ -1192,7 +1200,7 @@ internal sealed class CodexTurnExecutionCoordinator
 
     private static string FormatTurnFailureMessage(Exception exception)
     {
-        string message = exception.Message;
+        string message = CodexTextFormatting.RuntimeError(exception.Message);
         if (exception is UnauthorizedAccessException)
         {
             return $"Permission denied while Codex was running: {message}";

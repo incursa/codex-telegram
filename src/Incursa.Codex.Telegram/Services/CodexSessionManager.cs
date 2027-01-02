@@ -10,6 +10,10 @@ internal interface ICodexSessionManager
 {
     Task<IReadOnlyCollection<CodexSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken);
 
+    Task<IReadOnlyCollection<CodexSessionSummary>> ListManagedSessionsAsync(
+        IReadOnlyCollection<string> trackedSessionIds, string? activeSessionId, CancellationToken cancellationToken)
+        => ListSessionsAsync(cancellationToken);
+
     Task<CodexSessionSummary> CreateSessionAsync(CreateCodexSessionRequest request, CancellationToken cancellationToken);
 
     Task<CodexSessionSummary?> GetSessionAsync(string sessionId, CancellationToken cancellationToken);
@@ -25,6 +29,9 @@ internal interface ICodexSessionManager
     Task SteerAsync(string sessionId, IReadOnlyList<CodexInputItem> input, CancellationToken cancellationToken);
 
     Task<CodexSessionModelSettings> GetModelSettingsAsync(string sessionId, CancellationToken cancellationToken);
+
+    Task<CodexSessionModelSettings> GetModelSettingsAsync(CodexSessionSummary session, CancellationToken cancellationToken)
+        => GetModelSettingsAsync(session.Id, cancellationToken);
 
     Task<CodexSessionModelSettings> UpdateModelSettingsAsync(
         string sessionId,
@@ -131,6 +138,54 @@ internal sealed class CodexGatewaySessionManager : ICodexSessionManager
         _codexOptions = codexOptions.Value;
     }
 
+    public async Task<IReadOnlyCollection<CodexSessionSummary>> ListManagedSessionsAsync(
+        IReadOnlyCollection<string> trackedSessionIds, string? activeSessionId, CancellationToken cancellationToken)
+    {
+        // The picker can open from local session metadata before the CLI starts.
+        // Selection still resolves the requested thread against the runtime.
+        HashSet<string> candidates = new(trackedSessionIds, StringComparer.OrdinalIgnoreCase);
+        candidates.UnionWith(_turnCoordinator.GetActiveThreadIds());
+        if (!string.IsNullOrWhiteSpace(activeSessionId))
+        {
+            candidates.Add(activeSessionId);
+        }
+        candidates.ExceptWith(await _stateStore.GetForgottenSessionIdsAsync(cancellationToken).ConfigureAwait(false));
+
+        Dictionary<string, CodexSessionSummary> sessions = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> missing = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string id in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var manifest = await _manifestStore.ReadAsync(id, cancellationToken).ConfigureAwait(false);
+            if (manifest is not null && string.Equals(manifest.ThreadId, id, StringComparison.OrdinalIgnoreCase))
+            {
+                sessions[id] = ToSummary(manifest, _turnCoordinator.TryGetActiveTurnState(id), ResolveCloseout(id, manifest));
+                if (!string.IsNullOrWhiteSpace(manifest.ThreadName))
+                {
+                    continue;
+                }
+            }
+            missing.Add(id);
+        }
+
+        // A thread first selected from History can have an empty settings-only
+        // manifest. Resolve one such thread directly, or batch the missing set
+        // in a single account request for clients that lack direct reads.
+        if (missing.Count > 0)
+        {
+            var threads = await _gateway.ListThreadsAsync(
+                new CodexThreadListQuery(null, "all", "updatedAt", true, null, SessionListLimit, missing.Count == 1 ? missing.Single() : null),
+                cancellationToken).ConfigureAwait(false);
+            foreach (var thread in threads.Where(thread => missing.Contains(thread.Id)))
+            {
+                var closeout = sessions.GetValueOrDefault(thread.Id)?.LastTurnCloseout ?? ResolveCloseout(thread.Id, null);
+                sessions[thread.Id] = ToSummary(thread, _turnCoordinator.TryGetActiveTurnState(thread.Id), closeout);
+            }
+        }
+
+        return sessions.Values.OrderByDescending(session => session.LastActivityUtc).ToArray();
+    }
+
     public async Task<IReadOnlyCollection<CodexSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
     {
         IReadOnlyCollection<string> forgottenSessionIds = await _stateStore.GetForgottenSessionIdsAsync(cancellationToken).ConfigureAwait(false);
@@ -202,8 +257,24 @@ internal sealed class CodexGatewaySessionManager : ICodexSessionManager
             return null;
         }
 
-        IReadOnlyCollection<CodexSessionSummary> sessions = await ListSessionsAsync(cancellationToken).ConfigureAwait(false);
-        return sessions.FirstOrDefault(session => string.Equals(session.Id, sessionId, StringComparison.OrdinalIgnoreCase));
+        // A control targeting one session should not load manifests for the
+        // entire account. Preserve the same tracked-session fallback as /sessions.
+        var threads = await _gateway.ListThreadsAsync(
+            new CodexThreadListQuery(null, "all", "updatedAt", true, null, SessionListLimit, sessionId),
+            cancellationToken).ConfigureAwait(false);
+        var thread = threads.FirstOrDefault(item => string.Equals(item.Id, sessionId, StringComparison.OrdinalIgnoreCase));
+        if (thread is null && !(await _stateStore.GetTrackedSessionIdsAsync(cancellationToken).ConfigureAwait(false))
+            .Contains(sessionId, StringComparer.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        string id = thread?.Id ?? sessionId;
+        var manifest = await _manifestStore.ReadAsync(id, cancellationToken).ConfigureAwait(false);
+        var active = _turnCoordinator.TryGetActiveTurnState(id);
+        var closeout = ResolveCloseout(id, manifest);
+        return thread is not null ? ToSummary(thread, active, closeout)
+            : manifest is null ? null : ToSummary(manifest, active, closeout);
     }
 
     public async Task<CodexThreadExecutionVm> SendAsync(string sessionId, string input, CancellationToken cancellationToken)
@@ -283,7 +354,12 @@ internal sealed class CodexGatewaySessionManager : ICodexSessionManager
     public async Task<CodexSessionModelSettings> GetModelSettingsAsync(string sessionId, CancellationToken cancellationToken)
     {
         CodexSessionSummary session = await RequireSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
-        CodexThreadManifestRecord manifest = await _manifestStore.GetOrCreateAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        return await GetModelSettingsAsync(session, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<CodexSessionModelSettings> GetModelSettingsAsync(CodexSessionSummary session, CancellationToken cancellationToken)
+    {
+        CodexThreadManifestRecord manifest = await _manifestStore.GetOrCreateAsync(session.Id, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<CodexModelVm> models = await _gateway.ListModelsAsync(cancellationToken).ConfigureAwait(false);
         return BuildModelSettings(session, manifest, models);
     }

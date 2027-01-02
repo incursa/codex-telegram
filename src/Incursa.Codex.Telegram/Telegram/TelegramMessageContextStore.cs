@@ -28,6 +28,8 @@ internal interface ITelegramMessageContextStore
 {
     ValueTask RecordAsync(TelegramMessageContextRecord message, CancellationToken cancellationToken);
 
+    bool IsCardCovered(TelegramConversationScope conversation, int messageId) => false;
+
     Task<TelegramReplyContext?> ResolveReplyContextAsync(
         TelegramConversationScope conversation,
         int messageId,
@@ -40,6 +42,7 @@ internal sealed class TelegramMessageContextStore : ITelegramMessageContextStore
 {
     private const int MaxMessagesPerConversation = 80;
     private const int MaxStoredTextLength = 2_000;
+    private const int LargeMessageThreshold = 320;
 
     private readonly object _gate = new();
     private readonly Dictionary<TelegramConversationScope, List<TelegramMessageContextRecord>> _messagesByConversation = [];
@@ -72,6 +75,42 @@ internal sealed class TelegramMessageContextStore : ITelegramMessageContextStore
         }
 
         return ValueTask.CompletedTask;
+    }
+
+    public bool IsCardCovered(TelegramConversationScope conversation, int messageId)
+    {
+        if (messageId <= 0)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            if (!_messagesByConversation.TryGetValue(conversation, out var messages))
+            {
+                return false;
+            }
+
+            // RecordAsync replaces edits in place. Compare IDs because edits can
+            // arrive out of order and Telegram can skip IDs within a topic.
+            int newer = 0;
+            foreach (var message in messages)
+            {
+                if (message.MessageId <= messageId || message.Author != TelegramMessageAuthor.Bot
+                    || TelegramReplyContextTextClassifier.IsLiveCard(message.Text))
+                {
+                    continue;
+                }
+
+                newer++;
+                if (message.Text.Length > LargeMessageThreshold || newer >= 2)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
     }
 
     public Task<TelegramReplyContext?> ResolveReplyContextAsync(
@@ -209,6 +248,15 @@ internal sealed class NullTelegramMessageContextStore : ITelegramMessageContextS
 
 internal static class TelegramReplyContextTextClassifier
 {
+    internal static bool IsLiveCard(string text)
+        => text.StartsWith("Working · ", StringComparison.Ordinal)
+            || text.StartsWith("Reply ready · ", StringComparison.Ordinal)
+            || text.StartsWith("Done · ", StringComparison.Ordinal)
+            || text.StartsWith("Stopped · ", StringComparison.Ordinal)
+            || text.StartsWith("Failed · ", StringComparison.Ordinal)
+            || text == "Progress continues below."
+            || text.StartsWith("--- live card:", StringComparison.OrdinalIgnoreCase);
+
     public static bool ShouldSuppressBotReplyContext(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))
@@ -218,7 +266,19 @@ internal static class TelegramReplyContextTextClassifier
 
         string normalized = text.Trim().ReplaceLineEndings("\n");
 
-        return normalized.StartsWith("--- live card:", StringComparison.OrdinalIgnoreCase)
+        return IsLiveCard(normalized)
+            || normalized.StartsWith("Turn failed\n", StringComparison.Ordinal)
+            || normalized.StartsWith("Codex error\n", StringComparison.Ordinal)
+            || normalized.StartsWith("Still working · ", StringComparison.Ordinal)
+            || normalized.StartsWith("Still working\n", StringComparison.Ordinal)
+            || normalized is "Working on it." or "Turn failed" or "Codex error"
+            || normalized.StartsWith("Session · ", StringComparison.Ordinal) && normalized.Contains(" queued", StringComparison.Ordinal)
+            || normalized.StartsWith("Session options · ", StringComparison.Ordinal)
+            || normalized.StartsWith("Home · ", StringComparison.Ordinal)
+            || normalized.StartsWith("Update Telegram menu?", StringComparison.Ordinal)
+            || normalized.StartsWith("Draft · ", StringComparison.Ordinal)
+            || normalized.StartsWith("Draft\n", StringComparison.Ordinal)
+            || normalized is "Sending…" or "Sent to Codex" or "Sent to this turn" or "Draft cancelled" or "Draft expired"
             || normalized.StartsWith("--- codex error", StringComparison.OrdinalIgnoreCase)
             || normalized.StartsWith("--- codex status", StringComparison.OrdinalIgnoreCase)
             || normalized.StartsWith("Codex failed", StringComparison.OrdinalIgnoreCase)

@@ -101,76 +101,33 @@ internal sealed record TelegramSessionCardBehavior(
         TelegramSessionUiState state,
         string? activeTurnId)
     {
-        List<IReadOnlyList<TelegramReplyButton>> rows = [];
-        switch (state)
+        if (!string.IsNullOrWhiteSpace(activeTurnId))
         {
-            case TelegramSessionUiState.Working:
-            case TelegramSessionUiState.Waiting:
-                rows.Add(
-                    [
-                        new TelegramReplyButton("Steer", $"input:{session.Id}|steer"),
-                        new TelegramReplyButton("Queue next", $"input:{session.Id}|queue"),
-                    ]);
-                if (!string.IsNullOrWhiteSpace(activeTurnId))
-                {
-                    rows.Add([new TelegramReplyButton("Stop / Cancel", $"stop:{session.Id}")]);
-                }
-
-                break;
-            case TelegramSessionUiState.Starting:
-                rows.Add([new TelegramReplyButton("Queue next", $"input:{session.Id}|queue")]);
-                rows.Add([new TelegramReplyButton("Stop / Cancel", $"stop:{session.Id}")]);
-                break;
-            case TelegramSessionUiState.Draining:
-            case TelegramSessionUiState.DeliveryDelayed:
-                rows.Add(
-                    [
-                        new TelegramReplyButton("Status / Refresh", $"status:{session.Id}"),
-                        new TelegramReplyButton("Queue next", $"input:{session.Id}|queue"),
-                    ]);
-                break;
-            case TelegramSessionUiState.Failed:
-            case TelegramSessionUiState.Unavailable:
-            case TelegramSessionUiState.OutputCompacted:
-                rows.Add([new TelegramReplyButton("Status / Refresh", $"status:{session.Id}")]);
-                break;
-            default:
-                rows.Add([new TelegramReplyButton("Send / Add Input", $"input:{session.Id}|send")]);
-                break;
+            return [[new("Steer", $"input:{session.Id}|steer"), new("Queue next", $"input:{session.Id}|queue")]];
         }
-
-        rows.Add(
-            [
-                new TelegramReplyButton("Tail / History", $"tail:{session.Id}"),
-                new TelegramReplyButton("Debug / Trace", $"trace:{session.Id}"),
-            ]);
-        rows.Add(
-            [
-                new TelegramReplyButton("Output Mode", "output:mode"),
-                new TelegramReplyButton("Show Updates", $"turn:updates|{session.Id}"),
-            ]);
-        rows.Add(
-            [
-                new TelegramReplyButton("Model", $"model:{session.Id}"),
-                new TelegramReplyButton("Thinking", $"thinking:{session.Id}"),
-            ]);
-        return rows;
+        return state switch
+        {
+            TelegramSessionUiState.Starting or TelegramSessionUiState.Draining or TelegramSessionUiState.DeliveryDelayed
+                => [[new("Queue next", $"input:{session.Id}|queue")]],
+            TelegramSessionUiState.Unavailable or TelegramSessionUiState.Failed => [],
+            _ => [[new("Add input", $"input:{session.Id}|send"), new("History", $"tail:{session.Id}")]],
+        };
     }
 
     private static string FormatState(TelegramSessionUiState state)
         => state switch
         {
             TelegramSessionUiState.Idle => "Ready",
-            TelegramSessionUiState.Starting => "Codex is starting",
-            TelegramSessionUiState.Working => "Codex is working",
-            TelegramSessionUiState.Waiting => "Codex is waiting for input",
-            TelegramSessionUiState.Draining => "Codex finished; sending remaining Telegram output",
-            TelegramSessionUiState.Completed => "Codex finished; Telegram delivery complete",
-            TelegramSessionUiState.Interrupted => "Codex interrupted",
-            TelegramSessionUiState.Failed => "Codex failed",
+            TelegramSessionUiState.Starting => "Starting",
+            TelegramSessionUiState.Working => "Working",
+            TelegramSessionUiState.Waiting => "Waiting for you",
+            TelegramSessionUiState.Draining => "Finished · Sending remaining replies",
+            TelegramSessionUiState.Completed => "Delivered",
+            TelegramSessionUiState.Interrupted => "Interrupted",
+            TelegramSessionUiState.Failed => "Failed",
             TelegramSessionUiState.Unavailable => "Session unavailable",
             TelegramSessionUiState.DeliveryDelayed => "Telegram delivery delayed",
-            TelegramSessionUiState.OutputCompacted => "Output compacted; open trace/history for full details",
+            TelegramSessionUiState.OutputCompacted => "Shortened output · Check History",
             _ => state.ToString(),
         };
 

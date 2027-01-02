@@ -39,7 +39,7 @@ internal static class CodexViewModelMapper
         => new(
             turn.Id,
             turn.Status.ToString(),
-            RepairTextOrNull(turn.Error?.Message),
+            RepairTextOrNull(CodexTextFormatting.RuntimeError(turn.Error?.Message)),
             SelectFinalResponse(turn.Items),
             turn.Usage is null ? null : ToUsageVm(turn.Usage),
             turn.Items.Select(ToTurnItemVm).ToArray())
@@ -108,7 +108,7 @@ internal static class CodexViewModelMapper
             CodexThreadErrorEvent threadError => new CodexTimelineEntryVm(
                 evt.Type,
                 "Thread error",
-                RepairTextOrNull(threadError.Error.Message),
+                RepairTextOrNull(CodexTextFormatting.RuntimeError(threadError.Error.Message)),
                 threadError.WillRetry ? "Will retry." : null,
                 "danger",
                 DateTimeOffset.UtcNow,
@@ -130,6 +130,21 @@ internal static class CodexViewModelMapper
                 : evt.RawEventType;
         string? threadId = ResolveThreadId(evt.ThreadId, fallbackThreadId);
         string? turnId = string.IsNullOrWhiteSpace(evt.TurnId) ? null : evt.TurnId;
+        // The SDK groups startup notices with errors. Project only a safe summary
+        // before copying any raw path, detail, or message into retained history.
+        if (!evt.IsTerminal && evt.Kind is (CodexTurnEventKind.Error or CodexTurnEventKind.Activity)
+            && type is ("configWarning" or "deprecationNotice" or "warning"))
+        {
+            string summary = type switch
+            {
+                "configWarning" => "Check the local configuration for unsupported settings.",
+                "deprecationNotice" => "A setting or feature is deprecated. Review the local configuration.",
+                _ => "Review the warning on the host.",
+            };
+            return new CodexTimelineEntryVm(type, "Runtime warning", null, summary, "warning",
+                evt.Timestamp, threadId, turnId, new Dictionary<string, string?>(), false);
+        }
+
         Dictionary<string, string?> metadata = evt.Metadata.ToDictionary(
             pair => pair.Key,
             pair => pair.Value,
@@ -184,11 +199,22 @@ internal static class CodexViewModelMapper
             _ => !evt.IsUserVisibleByDefault,
         };
 
+        bool failure = evt.Kind == CodexTurnEventKind.Error || evt.TerminalState == CodexTurnTerminalState.Failed;
+        if (failure)
+        {
+            title = CodexTextFormatting.RuntimeError(title);
+            metadata.Remove("path");
+            foreach (string key in metadata.Keys.ToArray())
+            {
+                metadata[key] = CodexTextFormatting.RuntimeError(metadata[key]);
+            }
+        }
+
         return new CodexTimelineEntryVm(
             type,
             title,
             evt.Kind == CodexTurnEventKind.Terminal ? FormatTerminalSubtitle(evt) : null,
-            RepairTextOrNull(evt.Text),
+            RepairTextOrNull(failure ? CodexTextFormatting.RuntimeError(evt.Text) : evt.Text),
             severity,
             evt.Timestamp == default ? DateTimeOffset.UtcNow : evt.Timestamp,
             threadId,
@@ -352,7 +378,7 @@ internal static class CodexViewModelMapper
         string severity,
         string? threadId)
     {
-        string? body = RepairTextOrNull(turn.Error?.Message);
+        string? body = RepairTextOrNull(CodexTextFormatting.RuntimeError(turn.Error?.Message));
         if (string.IsNullOrWhiteSpace(body))
         {
             body = SelectFinalResponse(turn.Items);

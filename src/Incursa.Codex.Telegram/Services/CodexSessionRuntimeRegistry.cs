@@ -161,9 +161,21 @@ internal sealed class CodexSessionRuntimeRegistry : ICodexTurnExecutionCoordinat
                 continue;
             }
 
+            CodexRuntimeSlot slot;
             try
             {
-                CodexRuntimeSlot slot = await GetOrCreateForThreadAsync(threadId, cancellationToken).ConfigureAwait(false);
+                using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                startup.CancelAfter(TimeSpan.FromSeconds(12));
+                slot = await GetOrCreateForThreadAsync(threadId, startup.Token).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(exception, "Runtime unavailable during restart. Keeping interrupted turn markers for recovery.");
+                break;
+            }
+
+            try
+            {
                 CodexThreadOptions threadOptions = CodexOptionMapper.BuildThreadOptions(_telegramOptions, new CodexThreadContextSubmission(), manifest);
                 ICodexThreadHandle thread = await slot.Client.ResumeThreadAsync(threadId, threadOptions, cancellationToken).ConfigureAwait(false);
                 ICodexTurnHandle turn = await thread.AttachTurnAsync(
@@ -206,6 +218,10 @@ internal sealed class CodexSessionRuntimeRegistry : ICodexTurnExecutionCoordinat
             catch (InvalidOperationException exception)
             {
                 await ClearStaleInterruptedTurnMarkerAsync(threadId, turnId, exception, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(exception, "Reattachment unavailable. Retaining the interrupted turn for recovery.");
             }
         }
 

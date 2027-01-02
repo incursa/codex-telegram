@@ -1,3 +1,5 @@
+using Incursa.Codex.Telegram.Options;
+using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types;
 
 namespace Incursa.Codex.Telegram.Configuration;
@@ -13,6 +15,8 @@ internal enum TelegramSetupOwnership
 internal enum TelegramSetupOperationStatus
 {
     Succeeded,
+    Unchanged,
+    Preserved,
     Failed,
     Skipped,
 }
@@ -47,6 +51,28 @@ internal sealed record TelegramProfileSetupOptions
     public string? ShortDescription { get; init; }
 
     public string? ProfilePhotoPath { get; init; }
+
+    public bool UsePackagedPhoto { get; init; }
+
+    public bool FillEmptyFieldsOnly { get; init; }
+
+    public bool PrivateChatDefaults { get; init; }
+
+    internal const string SuggestedDescription = "Send a task to your local Codex session. Use /home to start a task, check progress or find help.";
+    internal const string SuggestedAbout = "Control a local Codex session from Telegram. Access is limited to approved users.";
+
+    internal static TelegramProfileSetupOptions MenuOnly(CodexTelegramMode mode)
+        => new() { Commands = TelegramCommandCatalog.CreateDefaultCommands(mode) };
+
+    internal static TelegramProfileSetupOptions PrivateChat(CodexTelegramMode mode)
+        => MenuOnly(mode) with
+        {
+            Description = SuggestedDescription,
+            ShortDescription = SuggestedAbout,
+            UsePackagedPhoto = true,
+            FillEmptyFieldsOnly = true,
+            PrivateChatDefaults = true,
+        };
 }
 
 /// <summary>Result for one command/menu/profile operation.</summary>
@@ -57,7 +83,34 @@ internal sealed record TelegramSetupOperationResult(
     string? FailureReason = null,
     string? BotFatherFallback = null)
 {
-    public bool Succeeded => Status == TelegramSetupOperationStatus.Succeeded;
+    public bool Succeeded => Status is TelegramSetupOperationStatus.Succeeded or TelegramSetupOperationStatus.Unchanged or TelegramSetupOperationStatus.Preserved;
+
+    public string Summary
+    {
+        get
+        {
+            string label = Operation switch
+            {
+                "setMyCommands" => "Commands",
+                "setChatMenuButton" => "Menu button",
+                "setMyName" => "Display name",
+                "setMyDescription" => "Description",
+                "setMyShortDescription" => "About",
+                "setMyProfilePhoto" => "Photo",
+                "setMySettings" => "Group joins and privacy",
+                _ => "Telegram setup",
+            };
+            return Status switch
+            {
+                TelegramSetupOperationStatus.Succeeded => $"{label} updated",
+                TelegramSetupOperationStatus.Unchanged => $"{label} already up to date",
+                TelegramSetupOperationStatus.Preserved when Operation == "setChatMenuButton" => "Kept your Mini App button",
+                TelegramSetupOperationStatus.Preserved => $"Kept existing {label.ToLowerInvariant()}",
+                TelegramSetupOperationStatus.Skipped => $"{label} skipped",
+                _ => $"{label} failed. {FailureReason}",
+            };
+        }
+    }
 
     public bool Failed => Status == TelegramSetupOperationStatus.Failed;
 }
@@ -104,126 +157,121 @@ internal sealed class TelegramProfileSetup
         return ApplyCoreAsync(token, options ?? new TelegramProfileSetupOptions(), cancellationToken);
     }
 
+    internal static Task<string> SyncMenuAsync(string? token, CodexTelegramMode mode, CancellationToken cancellationToken)
+        => SyncMenuAsync(new TelegramSetupClient(), token, mode, cancellationToken);
+
+    internal static async Task<string> SyncMenuAsync(
+        ITelegramProfileSetupClient client,
+        string? token,
+        CodexTelegramMode mode,
+        CancellationToken cancellationToken)
+    {
+        if (!TelegramBotToken.TryNormalize(token, out string normalized, out _))
+        {
+            return "Check the bot token on the host and try again.";
+        }
+
+        TelegramProfileSetupResult result = await ApplyAsync(
+            client,
+            normalized,
+            TelegramProfileSetupOptions.MenuOnly(mode),
+            cancellationToken).ConfigureAwait(false);
+        string summary = string.Join("\n", result.Operations.Select(operation => operation.Summary));
+        return result.HasFailures
+            ? $"{summary}\nTry again or review Telegram setup on the host."
+            : $"{summary}\nType / to see commands. Use /home if Telegram still shows the old list.";
+    }
+
     private async Task<TelegramProfileSetupResult> ApplyCoreAsync(
         string token,
         TelegramProfileSetupOptions options,
         CancellationToken cancellationToken)
     {
         List<TelegramSetupOperationResult> results = [];
-        IReadOnlyList<BotCommand> commands = options.Commands ?? TelegramCommandCatalog.CreateDefaultCommands();
 
-        results.Add(await RunAsync(
-            "setMyCommands",
-            options.CommandsOwnership,
-            options.CommandsOwnership == TelegramSetupOwnership.AppManaged,
-            () => _client.SetMyCommandsAsync(token, commands, options.LanguageCode, cancellationToken),
-            token,
-            cancellationToken).ConfigureAwait(false));
+        async Task RunAsync(
+            string operation,
+            TelegramSetupOwnership ownership,
+            Func<CancellationToken, Task<TelegramSetupOperationStatus>> action,
+            string fallback)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (ownership == TelegramSetupOwnership.Manual)
+            {
+                results.Add(new(operation, TelegramSetupOperationStatus.Skipped, ownership));
+                return;
+            }
 
-        results.Add(await RunAsync(
-            "setChatMenuButton",
-            options.MenuButtonOwnership,
-            options.MenuButtonOwnership == TelegramSetupOwnership.AppManaged,
-            () => _client.SetChatMenuButtonAsync(token, options.MenuButtonChatId, options.MenuButton ?? new MenuButtonCommands(), cancellationToken),
-            token,
-            cancellationToken).ConfigureAwait(false));
+            using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                TelegramSetupOperationStatus status = await action(timeout.Token).ConfigureAwait(false);
+                results.Add(new(operation, status, ownership));
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                // Neither Telegram request URLs nor local file errors belong in chat or the wizard.
+                string reason = exception switch
+                {
+                    ApiRequestException { ErrorCode: 401 } => "Verify the bot token on the host.",
+                    ApiRequestException { ErrorCode: 429 } => "Telegram is limiting requests. Wait before retrying.",
+                    OperationCanceledException => "Telegram didn't respond in time.",
+                    HttpRequestException => "Check the connection to Telegram.",
+                    IOException or InvalidDataException or UnauthorizedAccessException => "Choose a readable JPEG photo.",
+                    _ => "Telegram couldn't apply this setting.",
+                };
+                results.Add(new(operation, TelegramSetupOperationStatus.Failed, ownership, reason, fallback));
+            }
+        }
+
+        await RunAsync("setMyCommands", options.CommandsOwnership,
+            ct => _client.SetMyCommandsAsync(token, options.Commands ?? TelegramCommandCatalog.CreateDefaultCommands(), options.LanguageCode, ct),
+            "Use /setcommands in @BotFather.").ConfigureAwait(false);
+
+        await RunAsync("setChatMenuButton", options.MenuButtonOwnership,
+            ct => _client.SetChatMenuButtonAsync(token, options.MenuButtonChatId, options.MenuButton ?? new MenuButtonCommands(), ct),
+            "Check the Menu Button under Bot Settings in @BotFather.").ConfigureAwait(false);
+
+        if (options.PrivateChatDefaults)
+        {
+            await RunAsync("setMySettings", TelegramSetupOwnership.AppManaged,
+                ct => _client.SetPrivateChatDefaultsAsync(token, ct),
+                "In @BotFather use /setjoingroups to disable group joins and /setprivacy to enable privacy mode.").ConfigureAwait(false);
+        }
 
         if (options.Name is not null)
         {
-            results.Add(await RunAsync(
-                "setMyName",
-                options.NameOwnership,
-                options.NameOwnership == TelegramSetupOwnership.AppManaged,
-                () => _client.SetMyNameAsync(token, options.Name, options.LanguageCode, cancellationToken),
-                token,
-                cancellationToken).ConfigureAwait(false));
+            await RunAsync("setMyName", options.NameOwnership,
+                ct => _client.SetMyNameAsync(token, options.Name, options.LanguageCode, ct),
+                "Use /setname in @BotFather.").ConfigureAwait(false);
         }
 
         if (options.Description is not null)
         {
-            results.Add(await RunAsync(
-                "setMyDescription",
-                options.DescriptionOwnership,
-                options.DescriptionOwnership == TelegramSetupOwnership.AppManaged,
-                () => _client.SetMyDescriptionAsync(token, options.Description, options.LanguageCode, cancellationToken),
-                token,
-                cancellationToken).ConfigureAwait(false));
+            await RunAsync("setMyDescription", options.DescriptionOwnership,
+                ct => _client.SetMyDescriptionAsync(token, options.Description, options.FillEmptyFieldsOnly, options.LanguageCode, ct),
+                "Use /setdescription in @BotFather.").ConfigureAwait(false);
         }
 
         if (options.ShortDescription is not null)
         {
-            results.Add(await RunAsync(
-                "setMyShortDescription",
-                options.ShortDescriptionOwnership,
-                options.ShortDescriptionOwnership == TelegramSetupOwnership.AppManaged,
-                () => _client.SetMyShortDescriptionAsync(token, options.ShortDescription, options.LanguageCode, cancellationToken),
-                token,
-                cancellationToken).ConfigureAwait(false));
+            await RunAsync("setMyShortDescription", options.ShortDescriptionOwnership,
+                ct => _client.SetMyShortDescriptionAsync(token, options.ShortDescription, options.FillEmptyFieldsOnly, options.LanguageCode, ct),
+                "Use /setabouttext in @BotFather.").ConfigureAwait(false);
         }
 
-        if (options.ProfilePhotoPath is not null)
+        if (options.ProfilePhotoPath is not null || options.UsePackagedPhoto)
         {
-            results.Add(await RunAsync(
-                "setMyProfilePhoto",
-                options.ProfilePhotoOwnership,
-                options.ProfilePhotoOwnership == TelegramSetupOwnership.AppManaged,
-                () => _client.SetMyProfilePhotoAsync(token, options.ProfilePhotoPath, cancellationToken),
-                token,
-                cancellationToken,
-                ProfilePhotoBotFatherFallback).ConfigureAwait(false));
+            await RunAsync("setMyProfilePhoto", options.ProfilePhotoOwnership,
+                ct => _client.SetMyProfilePhotoAsync(token, options.ProfilePhotoPath, options.FillEmptyFieldsOnly, ct),
+                ProfilePhotoBotFatherFallback).ConfigureAwait(false);
         }
 
         return new TelegramProfileSetupResult(results);
-    }
-
-    private static async Task<TelegramSetupOperationResult> RunAsync(
-        string operation,
-        TelegramSetupOwnership ownership,
-        bool shouldRun,
-        Func<Task> action,
-        string token,
-        CancellationToken cancellationToken,
-        string? fallback = null)
-    {
-        if (!shouldRun)
-        {
-            return new TelegramSetupOperationResult(
-                operation,
-                TelegramSetupOperationStatus.Skipped,
-                ownership,
-                "This setting is manually managed and was not changed by the app.",
-                fallback);
-        }
-
-        try
-        {
-            await action().ConfigureAwait(false);
-            return new TelegramSetupOperationResult(operation, TelegramSetupOperationStatus.Succeeded, ownership);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            return new TelegramSetupOperationResult(
-                operation,
-                TelegramSetupOperationStatus.Failed,
-                ownership,
-                SanitizeError(exception.Message, token),
-                fallback);
-        }
-    }
-
-    private static string SanitizeError(string? message, string token)
-    {
-        if (string.IsNullOrWhiteSpace(message))
-        {
-            return "Telegram rejected this setup operation.";
-        }
-
-        // Telegram.Bot normally returns a Bot API description, but keep this
-        // contract safe if a custom transport includes request details.
-        return message.Replace(token, "[redacted]", StringComparison.Ordinal);
     }
 }

@@ -4,6 +4,12 @@ namespace Incursa.Codex.Telegram.Services;
 
 internal static class CodexTextFormatting
 {
+    [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(message))]
+    internal static string? RuntimeError(string? message)
+        => message?.Contains("config.toml", StringComparison.OrdinalIgnoreCase) == true
+            ? "The CLI reported a configuration error. Check the local settings and retry /runtime status."
+            : message;
+
     private static readonly Encoding Cp437 = CreateCp437Encoding();
 
     public static string ResolveDisplayName(string? primary, string? fallback)

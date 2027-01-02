@@ -31,6 +31,16 @@ internal sealed record TelegramQueuedPrompt(
     string? CommandId = null,
     string? RunId = null)
 {
+    public int? SourceMessageId { get; init; }
+
+    public string? DispatchId { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Sending { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Paused { get; init; }
+
     /// <summary>
     /// Gets the Telegram conversation that owns this queued prompt.
     /// </summary>

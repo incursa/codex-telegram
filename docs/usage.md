@@ -20,7 +20,23 @@ For isolated parallel work, use /task new [name] [| baseRef]. It provisions a ta
 
 Telegram may open the profile Main Mini App and the chat menu Mini App with different initial presentation. The dashboard supports compact, full-height, and true fullscreen webviews. In compact mode it requests the maximum available height when the client allows that transition; use the `Fullscreen` button for a user-initiated true fullscreen transition when available. The `Webview` badge reflects the current client state, and returning to the app after minimizing or closing refreshes the dashboard data.
 
+## Session controls
+
+Open `/home` or `/menu` to choose a session, check your queue or change settings. The Telegram command picker is separate. The private operator can preview and refresh its defaults under **Settings** then **Update bot menu**. This affects everyone using the bot. See [Menus and buttons](menus.md) for the controls and [Telegram setup](botfather.md) for public profile and group settings.
+
+Tap **Session** or send `/status`. In private chat `/panel` opens the same controls. Check the current activity, model, thinking effort, reply style, pending count and available usage. Use **History** to check what finished. Open **More** then **Approvals** to review a pending plan question or recent recorded decisions. Command and file permissions follow host policy. Secret questions require a local session.
+
+- To bring progress to the bottom during a local turn, send `/live` or tap **Live here** in **Session** in private chat. The bot can also [move a covered card automatically](menus.md#live-turn-card). Only the newest card receives updates. The request runs once.
+- Use **Steer** to adjust the running turn or **Queue next** to save follow-up work. **Steer text** sends only the text and leaves files in the draft. After a partial send or a dispatch failure, auto-send pauses for that draft. Check History and Queue before choosing whether to retry or cancel.
+- **Interrupt and pause queue** asks the local runtime to interrupt the selected turn. It pauses queued sends for this private conversation and keeps the session. Check history before resuming the queue.
+- **More** then **Stop session** asks for confirmation before stopping the selected session and clearing its queue. The typed `/stop` command takes effect directly.
+- If the session is unavailable, use `/queue` to review saved work and `/runtime` for operator diagnostics. Check the last result before repeating a request.
+
+Open `/workers` as the designated operator to see the local machine and admitted remote machines. Check active leases and capacity. Choose **Drain** to stop new leases while current work finishes or **Resume** to accept work again. Confirm within two minutes. Refresh after an unavailable or changed heartbeat. To start work on an admitted machine, use `/task remote <workerId> [name]` with a configured task workspace.
+
 ## Normal Start
+
+Send `/runtime` from the operator’s private chat for [setup and browser sign-in](getting-started.md#install-and-sign-in-from-private-chat). Use **Check readiness** after signing in and **Check for updates** to compare CLI versions. **Setup and recovery** shows the exact confirmation commands. `/version` and `/update` refer to the bot.
 
 1. Start the bot from its app folder, or use the full executable path; settings resolve beside the executable by default. If that file is missing and the launch directory has `appsettings.Local.json`, the app uses the launch-directory file.
 2. Use `--run` for normal unattended operation.
@@ -87,7 +103,7 @@ Scope rules are deliberately cumulative:
 | Trusted group root | Allowlisted user plus trusted/allowlisted chat | Mention/reply or `/send` when privacy mode hides ordinary text. |
 | Forum topic | All group-root requirements plus a forum-enabled supergroup and topic permissions | `/topic current`, `/topics`, or `/send`; fix trust/permissions before treating silence as a Codex failure. |
 
-The app owns command parsing and `/help`. Guided setup can apply the app-owned command list and menu button through the Bot API, but it does not maintain a background sync. BotFather remains the manual path for profile text, group/privacy settings, and skipped or failed setup operations. If the picker is stale, use the manual command forms in [command-reference.md](command-reference.md).
+If Telegram still shows old shortcuts, the operator can open `/home` in private, choose **Settings** and **Update bot menu**, then confirm. Existing Mini App buttons stay in place. See [BotFather setup](botfather.md) for the local wizard and [command reference](command-reference.md) for slash commands.
 
 ## Sending Work
 
@@ -106,8 +122,10 @@ Use `/steer <text>` only while a turn is active. It is for steering an in-progre
 
 ## Model And Thinking Controls
 
+If the rate check runs slowly, the bot can show the previous reading with its UTC sample time. It expires after five minutes or at the first quota reset, whichever comes first. Use `/usage` for details.
+
 Use `/model` and `/thinking` to inspect or change the selected session's Codex model settings.
-Session, status, model, and thinking replies include a compact `Rate limits` line when Codex account data is available. Use `/usage` for full details and setup errors.
+Session, status, model, and thinking replies share successful usage samples for up to 30 seconds. A slow lookup can finish after a control reply and populate the next one. Use `/usage` for full details and setup errors.
 
 Common flow:
 
@@ -140,6 +158,8 @@ The bot does not create or isolate Codex credentials. Confirm the configured Cod
 
 ## Reading Output
 
+In Balanced mode, the bot acknowledges accepted local turns. Compact and Balanced send a brief elapsed-time update during longer local turns, including when no events arrive. Set `TelegramOutput:CompactPulseIntervalSeconds` to 30–120 seconds. This also controls how often a quiet LiveCard updates its elapsed time. These notices contain no tool output. Internal progress messages remain controlled separately by `TelegramBot:Outbound:IncludeProgressMessages`. In **Final only**, the bot sends a typing indicator while local work runs and skips the acknowledgement, progress card and reminders. Use `/send <text>` for a request without an input draft. Reply style leaves reasoning effort unchanged.
+
 Telegram output is rate-limited so busy sessions do not flood a chat, but final assistant output and queued text items are delivered as separate Telegram messages. Cards are the live control surface; the final answer is not edited in place.
 
 Expect these behaviors:
@@ -148,8 +168,8 @@ Expect these behaviors:
 2. Long individual messages may split across multiple Telegram messages.
 3. The bot does not combine unrelated queued text items into one visible Telegram message.
 4. If the local outbound buffer is compacted, the bot sends an explicit compaction notice instead of silently pretending older updates are still present.
-5. A completed turn emits a standalone `~~ fin ~~` marker after the final output so Telegram scrollback has an explicit end-of-turn signal.
-6. `/output mode` shows or changes the process-level output presentation mode.
+5. The final answer stays in chat as ordinary text, without a separate end marker. If a turn finishes without a reply, the bot points you to `/tail`.
+6. `/output mode` shows the reply style. The designated operator can change it for all chats from a private chat.
 7. `/turn updates`, `/turn full`, `/turn progress`, and `/turn final` show operational turn history retained by the bot.
 8. `/tail` is the best source when you suspect scrollback is incomplete.
 9. `/outbound` shows delayed outbound Telegram messages and chunks.
@@ -161,11 +181,11 @@ Output modes:
 
 1. `Compact` sends final output durably and publishes throttled still-working pulses while a turn is active and otherwise quiet.
 2. `Verbose` sends progress, update, and final messages as durable Telegram messages according to the normal filters. Use it when watching the full process is useful.
-3. `LiveCard` summarizes progress and updates into an editable live turn card. The card keeps a stable `Latest` line for assistant-visible output and a separate `Activity` line for ephemeral internal work. Final responses, errors, approval requests, artifacts, and the `~~ fin ~~` marker remain durable messages. The card does not show the internal Codex turn ID, and if Codex retries or restarts internally the same card is edited in place.
+3. `LiveCard` edits one message as work progresses. It shows elapsed time, current activity and a short preview. **Updates** opens recent activity and **Controls** opens the session panel. The card shows **Done**, **Stopped** or **Failed** at the end. Answers, errors, approval requests and files arrive separately.
 4. `Balanced` publishes concise lifecycle/tool milestones and sparse still-working pulses for routine progress; final output, errors, approvals, and artifacts remain durable.
 5. `FinalOnly` suppresses normal progress/update chatter and sends only final output, errors, approval requests, artifacts, and terminal summaries that need attention.
 
-Operational turn history is normalized and user-facing. It is separate from debug capture: history supports buttons such as `Show Updates`, `Show Full Turn`, and `Final`, while `/debug capture full on` records raw interface traffic for deeper diagnostics.
+Operational turn history is normalized and user-facing. It is separate from debug capture: history supports buttons such as `Updates`, `Full turn`, and `Final`, while `/debug capture full on` records raw interface traffic for deeper diagnostics.
 
 ## Text Formatting
 
@@ -208,18 +228,24 @@ Useful checks:
 
 Queue controls:
 
-1. Tap `Send now` to remove a queued prompt and steer the currently active turn with it. If no turn is active, the prompt stays queued.
+1. Tap `Send now` to steer the active turn. Check the result before trying again.
 2. Tap `Edit` to get the exact `/queue edit <id> <new text>` command for replacing prompt text.
 3. Tap `Delete` to remove one queued prompt and clean up any temporary attachment files.
 4. Send `/queue all` to see your queued prompts across conversations.
 
-Queued prompts are editable until they are drained or sent now. Once a prompt has been steered into an active turn, the bot cannot edit or recall that steering message.
+In private chat, `/queue pause` holds pending sends across restarts. It leaves active sends alone. Use `/queue resume` to resume automatic dispatch.
+
+If delivery is uncertain, the session queue waits for review. Check the session history, then use **Review** in `/queue`. Choose **Remove** when the original work was accepted or is no longer wanted. Choose **Retry once** only when you know the work should run again. A retry can repeat external effects. Review applies to one attempt in its original conversation. Resuming a paused queue doesn't retry uncertain sends.
+
+Queued prompts are editable until dispatch begins. Once a prompt has been steered into an active turn, the bot cannot edit or recall that steering message.
 
 Queueing is per session and per Telegram conversation. A trusted group root and each forum topic can continue independently when they are bound to different sessions.
 
 ## Attachments And Voice
 
 Images and documents can be sent with a prompt. Voice notes are transcribed before they are sent to Codex; Codex receives the transcript, not raw Telegram audio. Each voice note starts one editable live card that pulses while transcription is running and settles when the request completes.
+
+To skip drafts for ordinary short messages when idle, the operator can choose **Settings** → **Text input** → **Send directly** in private chat. Pair this with **Final only** for [quiet replies](menus.md#quiet-replies). This input setting affects only the current conversation. Choose **Use default** or restart to return to `TelegramInput:DefaultCaptureMode`. For the same behavior by default, configure `BundleWhenActiveOrMedia`.
 
 By default, the bot captures text, voice transcripts, images, and documents into an input bundle before starting Codex. Each new item resets the bundle's idle timer. The bundle automatically sends or queues after 25 seconds with no additional input, so a forgotten Send tap does not leave the transcript stranded. Use the buttons when you want to send, queue, steer, clear, or cancel earlier.
 

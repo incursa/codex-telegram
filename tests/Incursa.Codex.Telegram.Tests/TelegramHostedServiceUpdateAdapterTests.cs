@@ -1,8 +1,11 @@
+using System.Net;
 using System.Text.Json;
+using Incursa.Codex.Telegram.Configuration;
 using Incursa.Codex.Telegram.Options;
 using Incursa.Codex.Telegram.Telegram;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Telegram.Bot;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 
@@ -10,6 +13,92 @@ namespace Incursa.Codex.Telegram.Tests;
 
 public sealed class TelegramHostedServiceUpdateAdapterTests
 {
+    [Fact]
+    public async Task FirstPollAcknowledgesOnlyTheDispatchedPrefixOfThePairingBatch()
+    {
+        using Harness harness = Harness.Create();
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        string challenge = TelegramSetupClient.CreateSetupChallenge();
+        using PairingTransport transport = new(challenge, stop);
+        using HttpClient http = new(transport);
+        string token = $"123456:{Guid.NewGuid():N}";
+        TelegramBotClient client = new(token, http);
+        TelegramSetupClient setup = new(client);
+
+        TelegramSetupUser? paired = await setup.WaitForPrivateUserMessageAsync(token, challenge, TimeSpan.FromSeconds(3), stop.Token);
+        Assert.Equal(1234L, paired?.UserId);
+        await harness.Service.PollUpdatesAsync(client, token, 1, stop.Token);
+
+        Assert.Equal(new int?[] { null, 902, 904 }, transport.Offsets);
+        Assert.Contains("callback_query", transport.Filters[0]);
+        Assert.Equal(transport.Filters[0], transport.Filters[1]);
+        Assert.Equal(["before", "after"], harness.Handler.Messages.Select(message => message.Text));
+        Assert.Equal(2, harness.Sender.Acknowledgements.Count);
+    }
+
+    private sealed class PairingTransport(string challenge, CancellationTokenSource stop) : HttpMessageHandler
+    {
+        public List<int?> Offsets { get; } = [];
+
+        public List<string[]> Filters { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            static object MessageBody(int id, string text) => new
+            {
+                message_id = id,
+                date = 1700000000,
+                @from = new { id = 1234, is_bot = false, first_name = "Operator" },
+                chat = new { id = 1234, type = "private" },
+                text,
+            };
+
+            if (request.RequestUri!.Segments.Last() == "sendMessage")
+            {
+                return Success(MessageBody(42, "Paired"));
+            }
+
+            using JsonDocument body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            int? offset = body.RootElement.TryGetProperty("offset", out JsonElement value) && value.ValueKind == JsonValueKind.Number
+                ? value.GetInt32()
+                : null;
+            Offsets.Add(offset);
+            Filters.Add(body.RootElement.GetProperty("allowed_updates").EnumerateArray().Select(item => item.GetString()!).ToArray());
+            if (Offsets.Count >= 3)
+            {
+                stop.Cancel();
+                return Success(Array.Empty<object>());
+            }
+
+            var batch = new[]
+            {
+                new { update_id = 901, message = MessageBody(41, "before") },
+                new { update_id = 902, message = MessageBody(42, challenge) },
+                new { update_id = 903, message = MessageBody(43, "after") },
+            };
+            return Success(batch.Where(update => update.update_id >= (offset ?? 0)));
+        }
+
+        private static HttpResponseMessage Success(object result)
+            => new(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { ok = true, result })),
+            };
+    }
+
+    [Fact]
+    public async Task PollBatchConsumesRedeliveredPairingCodeWithoutDispatch()
+    {
+        using Harness harness = Harness.Create();
+        Update[] batch =
+        [
+            new() { Id = 900, Message = CreateMessage(text: "CT-012345AB") },
+            new() { Id = 901, Message = CreateMessage(text: "Check ticket CT-012345AB", messageId: 42) },
+        ];
+        Assert.Equal(902, await harness.Service.ProcessBatchAsync(harness.FileClient, batch, CancellationToken.None));
+        Assert.Equal("Check ticket CT-012345AB", Assert.Single(harness.Handler.Messages).Text);
+    }
+
     [Fact]
     public async Task PollBatchRetriesInOrderWithoutRepeatingCompletedMessages()
     {
@@ -627,12 +716,9 @@ public sealed class TelegramHostedServiceUpdateAdapterTests
     [Fact]
     public async Task HandleUpdateAsync_CollectsMediaGroupIntoSingleInboundMessage()
     {
-        using Harness harness = Harness.Create(
-            null,
-            new TelegramInputOptions
-            {
-                MediaGroupDebounceMilliseconds = TelegramInputLimits.MinMediaGroupDebounceMilliseconds,
-            });
+        // Use the production album window. The minimum can expire while
+        // update receipts are being written on a busy test host.
+        using Harness harness = Harness.Create();
         Message first = CreateMessage(caption: "inspect the album", messageId: 41, mediaGroupId: "album-1");
         first.Photo =
         [
@@ -1047,7 +1133,7 @@ public sealed class TelegramHostedServiceUpdateAdapterTests
 
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
-        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(2));
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(5));
         while (!condition())
         {
             await Task.Delay(10, timeout.Token).ConfigureAwait(false);

@@ -161,7 +161,7 @@ internal sealed record TelegramInboundCallback(
 
 internal sealed record TelegramReplyButton(string Text, string CallbackData);
 
-internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHandler
+internal sealed partial class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHandler
 {
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
@@ -177,9 +177,8 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     private const int ReplyContextPreviewLength = 1_200;
     private static readonly TimeSpan TelegramSendStartTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan TelegramSteerStartTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan InlineUsageSummaryTimeout = TimeSpan.FromMilliseconds(750);
+    private static readonly TimeSpan InlineUsageSummaryTimeout = TimeSpan.FromMilliseconds(200);
     private static readonly TimeSpan StatusUsageSummaryTimeout = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan InlineUsageSummaryCacheDuration = TimeSpan.FromSeconds(30);
 
     private readonly TelegramCommandParser _parser;
     private readonly TelegramMessageChunker _chunker;
@@ -206,6 +205,8 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     private readonly ITelegramDebugTraceStore _traceStore;
     private readonly ICodexSessionEventLog _eventLog;
     private readonly ICodexSupervisionLedger _supervisionLedger;
+    private readonly RuntimeSetup? _runtimeSetup;
+    private readonly RuntimeOperationQueue? _runtimeOperations;
     private readonly ICodexGateway? _gateway;
     private readonly ICodexTaskWorkspaceManager? _taskWorkspaceManager;
     private readonly ITelegramMiniAppBrowserPairingStore? _browserPairingStore;
@@ -224,13 +225,11 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     private readonly ILogger<TelegramCodexBotCommandHandler> _logger;
     private readonly RepositorySummaryService _repositorySummaryService;
     private readonly string? _configuredRepositoryPath;
+    private readonly string? _defaultWorkingDirectory;
     private readonly string? _repositoryDisplayLabel;
     private readonly CodexTelegramMode _workspaceMode;
     private readonly TimeSpan _steerStartTimeout;
-    private readonly SemaphoreSlim _usageSummaryLock = new(1, 1);
-    private bool _hasCachedUsageSummary;
-    private string? _cachedUsageSummary;
-    private DateTimeOffset _cachedUsageSummaryExpiresAtUtc;
+
 
     public TelegramCodexBotCommandHandler(
         TelegramCommandParser parser,
@@ -276,8 +275,19 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         CodexRemoteSessionControlRelay? remoteSessionControlRelay = null,
         CodexRemoteTaskWorkspaceRelay? remoteTaskWorkspaceRelay = null,
         CodexRemoteSessionSettingsRelay? remoteSessionSettingsRelay = null,
-        IOpenAiCredentialSetupService? openAiCredentialSetup = null)
+        IOpenAiCredentialSetupService? openAiCredentialSetup = null,
+        RuntimeSetup? runtimeSetup = null,
+        RuntimeOperationQueue? runtimeOperations = null,
+        ICodexCoordinatorWorkerStore? workerStore = null,
+        CodexRemoteWorkerControlRelay? workerRelay = null,
+        Func<string?, CodexTelegramMode, CancellationToken, Task<string>>? menuSync = null)
     {
+        _menuSync = menuSync ?? TelegramProfileSetup.SyncMenuAsync;
+        _workerStore = workerStore;
+        _workerRelay = workerRelay;
+        _coordinatorOptions = codexOptions?.Value.Coordinator;
+        _runtimeOperations = runtimeOperations;
+        _runtimeSetup = runtimeSetup;
         _parser = parser;
         _chunker = chunker;
         _sessionManager = sessionManager;
@@ -306,6 +316,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         _inputOptions = inputOptions.Value;
         _logger = logger;
         _workspaceMode = codexOptions?.Value.Mode ?? CodexTelegramMode.GeneralPurpose;
+        _defaultWorkingDirectory = codexOptions?.Value.Context.WorkingDirectory;
         _configuredRepositoryPath = _workspaceMode == CodexTelegramMode.Repository
             ? NormalizeConfiguredRepositoryPath(codexOptions?.Value.RepositoryRoot)
             : null;
@@ -391,7 +402,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                     command.Text.Length,
                     message.Attachments?.Count ?? 0);
                 if (await HasOpenInputBundleAsync(message, cancellationToken).ConfigureAwait(false)
-                    && await TryCaptureInputBundleAsync(message, command.Text, message.Attachments is { Count: > 0 }, "text", sender, cancellationToken).ConfigureAwait(false))
+                    && await TryHandleDraftOrIdleTextAsync(message, command.Text, message.Attachments is { Count: > 0 }, "text", sender, cancellationToken).ConfigureAwait(false))
                 {
                     return;
                 }
@@ -402,7 +413,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                     return;
                 }
 
-                if (await TryCaptureInputBundleAsync(message, command.Text, message.Attachments is { Count: > 0 }, "text", sender, cancellationToken).ConfigureAwait(false))
+                if (await TryHandleDraftOrIdleTextAsync(message, command.Text, message.Attachments is { Count: > 0 }, "text", sender, cancellationToken).ConfigureAwait(false))
                 {
                     return;
                 }
@@ -413,10 +424,23 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
 
             switch (command.Name)
             {
+                case "workers":
+                    await HandleWorkersAsync(message, command.Arguments, sender, cancellationToken);
+                    break;
+                case "live":
+                    await BringLiveCardHereAsync(message, sender, cancellationToken);
+                    break;
+                case "panel":
+                    await OpenPanelAsync(message, sender, cancellationToken);
+                    break;
+                case "runtime":
+                    await HandleRuntimeAsync(message, command.Arguments, sender, cancellationToken).ConfigureAwait(false);
+                    break;
                 case "help":
-                    await ReplyAsync(sender, message, BuildHelpText(), null, cancellationToken).ConfigureAwait(false);
+                    await ShowHelpAsync(message, command.Arguments, sender, cancellationToken);
                     break;
                 case "start":
+                case "menu":
                 case "home":
                     await HandleHomeAsync(message, sender, cancellationToken).ConfigureAwait(false);
                     break;
@@ -569,7 +593,11 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                     : message.Attachments is { Count: > 0 } ? "attachment message" : "message";
             _logger.LogError(exception, "Telegram {Action} failed for user {UserId}.", action, message.UserId);
             await ReactToSourceMessageAsync(sender, message, TelegramMessageReactionKind.Failed, cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, message, $"{FormatActionFailurePrefix(command, message)} failed: {exception.Message}", null, cancellationToken).ConfigureAwait(false);
+            string detail = exception is FileNotFoundException or System.ComponentModel.Win32Exception
+                || exception.Message.Contains("config.toml", StringComparison.OrdinalIgnoreCase)
+                ? "Check /runtime in the operator chat and review local configuration."
+                : exception.Message;
+            await ReplyAsync(sender, message, $"{FormatActionFailurePrefix(command, message)} failed: {detail}", null, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -603,16 +631,50 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
 
             switch (parts[0])
             {
+                case "browse":
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken);
+                    await HandleChooserPageAsync(callbackMessage, parts[1], sender, cancellationToken);
+                    break;
+                case "controls":
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken);
+                    await HandleStatusAsync(callbackMessage with { SourceMessageId = null }, parts[1], sender, cancellationToken);
+                    break;
+                case "updates":
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken);
+                    await HandleTurnCallbackAsync(callbackMessage with { SourceMessageId = null }, $"updates|{parts[1]}", sender, cancellationToken);
+                    break;
+                case "guide":
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken);
+                    await ShowHelpAsync(callbackMessage, parts[1], sender, cancellationToken);
+                    break;
+                case "more":
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken);
+                    await ShowSessionOptionsAsync(callbackMessage, parts[1], sender, cancellationToken);
+                    break;
+                case "panel":
+                case "workers":
+                case "review":
+                case "recover":
+                case "stop":
+                case "confirm":
+                case "dismiss":
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken);
+                    await HandleControlAsync(callbackMessage, parts[0], parts[1], sender, cancellationToken);
+                    break;
+                case "runtime" when parts[1] is "status" or "check" or "help" or "device":
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken);
+                    await HandleRuntimeAsync(callbackMessage, parts[1], sender, cancellationToken);
+                    break;
                 case "nav":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Opening menu.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleNavigationAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "use":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Selected.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleUseAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "project":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Selected project.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleProjectSelectAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "new":
@@ -623,49 +685,53 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                     await HandleSessionInputActionCallbackAsync(callbackMessage, callback.Id, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "status":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Status.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleStatusAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "model":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Model settings.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleModelMenuAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "modelset":
                 case "ms":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Updated model.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, "Updating model…", cancellationToken).ConfigureAwait(false);
                     await HandleModelSelectionAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "thinking":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Thinking settings.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleThinkingMenuAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "thinkingset":
                 case "ts":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Updated thinking.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, "Updating thinking…", cancellationToken).ConfigureAwait(false);
                     await HandleThinkingSelectionAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "back":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Back.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleStatusAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "tail":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Tail.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleTailAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "turn":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Turn history.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleTurnCallbackAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "output":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Output mode.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleOutputAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
+                case "inputmode" when parts[1] is "show" or "quick" or "draft" or "reset":
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken);
+                    await HandleInputModeAsync(callbackMessage, parts[1], sender, cancellationToken);
+                    break;
                 case "outmode":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Output mode updated.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleOutputAsync(callbackMessage, "mode " + parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "trace":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Trace.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleTraceAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "bsend":
@@ -690,7 +756,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                     await HandleBundleCancelCallbackAsync(callbackMessage, callback.Id, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "btrace":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Trace.", cancellationToken).ConfigureAwait(false);
+                    await sender.AnswerCallbackQueryAsync(callback.Id, null, cancellationToken).ConfigureAwait(false);
                     await HandleBundleTraceCallbackAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
                 case "qnow":
@@ -705,10 +771,6 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                     await sender.AnswerCallbackQueryAsync(callback.Id, "Deleting queued item.", cancellationToken).ConfigureAwait(false);
                     await HandleQueueDeleteCallbackAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
                     break;
-                case "stop":
-                    await sender.AnswerCallbackQueryAsync(callback.Id, "Stopping.", cancellationToken).ConfigureAwait(false);
-                    await HandleStopAsync(callbackMessage, parts[1], sender, cancellationToken).ConfigureAwait(false);
-                    break;
                 default:
                     await sender.AnswerCallbackQueryAsync(callback.Id, "Unsupported action.", cancellationToken).ConfigureAwait(false);
                     break;
@@ -722,7 +784,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         {
             _logger.LogError(exception, "Telegram callback {CallbackData} failed for user {UserId}.", callback.Data, callback.UserId);
             await sender.AnswerCallbackQueryAsync(callback.Id, "Action failed.", cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, callbackMessage, $"Action failed: {exception.Message}", null, cancellationToken).ConfigureAwait(false);
+            await ReplyAsync(sender, callbackMessage, $"Action failed: {CodexTextFormatting.RuntimeError(exception.Message)}", null, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -730,33 +792,58 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         => _workspaceMode == CodexTelegramMode.Repository
             && !string.IsNullOrWhiteSpace(_configuredRepositoryPath);
 
-    private async Task HandleHomeAsync(
-        TelegramInboundMessage message,
-        ITelegramBotMessageSender sender,
-        CancellationToken cancellationToken)
+    private bool IsRuntimeOperator(TelegramInboundMessage message)
+        => IsPrivateChat(message) && message.ChatId == message.UserId && message.UserId > 0
+            && IsAllowedUser(message.UserId)
+            && (_options.RuntimeOperatorUserId is long user ? user == message.UserId : _options.AllowedUserIds.Length == 1);
+
+    private async Task HandleRuntimeAsync(TelegramInboundMessage message, string arguments,
+        ITelegramBotMessageSender sender, CancellationToken cancellationToken)
     {
-        ResolvedSession active = await ResolveActiveSessionAsync(message.ConversationScope, cancellationToken).ConfigureAwait(false);
-        string? repositoryName = IsRepositoryMode
-            ? (_repositoryDisplayLabel ?? CodexTextFormatting.ResolveProjectName(_configuredRepositoryPath))
-            : null;
-        StringBuilder builder = new();
-        builder.AppendLine(IsRepositoryMode ? "Codex Telegram · repository mode" : "Codex Telegram · general mode");
-        if (IsRepositoryMode)
+        if (!IsRuntimeOperator(message) || _runtimeSetup is null)
         {
-            builder.AppendLine($"Repository: {repositoryName}");
-            builder.AppendLine("This bot is bound to this repository; project switching and other repository sessions are disabled.");
+            await ReplyAsync(sender, message, "CLI setup requires the designated operator in their private chat.", null, cancellationToken);
+            return;
         }
 
-        builder.AppendLine(active.Session is null
-            ? "No session is selected. Send a prompt to create one automatically."
-            : $"Active session: {active.Session.Name} ({GetShortSessionId(active.Session.Id)})");
-        builder.AppendLine("Use /status for the active session, /repo for repository status, or /help for commands.");
-        await ReplyAsync(
-            sender,
-            message,
-            builder.ToString().TrimEnd(),
-            active.Session is null ? BuildNoSessionButtons(IsRepositoryMode) : BuildSessionButtons([active.Session], includeUse: false),
-            cancellationToken).ConfigureAwait(false);
+        string action = arguments.Trim().ToLowerInvariant();
+        if (action.Length == 0)
+        {
+            action = "status";
+        }
+
+        async Task RunAsync(CancellationToken token)
+        {
+            async Task<bool> IdleAsync()
+                => !_turnCoordinator.HasActiveTurn
+                    && (_workerRegistry is null || (await _workerRegistry.GetSnapshotAsync(token)).ActiveLeaseCount == 0)
+                    && (action != "upgrade confirm" || (await _stateStore.ListQueuedPromptsAsync(null, null, token)).Count == 0);
+
+            string result = await _runtimeSetup.ExecuteAsync(action, IdleAsync, token);
+            await ReplyAsync(sender, message, result,
+                [
+                    [new("Check readiness", "runtime:status"), new("Check for updates", "runtime:check")],
+                    [new("Setup and recovery", "runtime:help"), new("Device sign-in", "runtime:device")],
+                    [new("Session panel", "panel:open"), new("Home", "nav:home")],
+                ], token, includeNavigationButtons: false);
+        }
+
+        if (action is "install confirm" or "upgrade confirm" or "repair confirm" or "login confirm" or "rollback confirm")
+        {
+            string notice = action == "login confirm"
+                ? "If sign-in is needed, finish in the browser on the host within five minutes. Never paste a code or link here."
+                : "Checking the CLI. The current process stays on its original version.";
+            await ReplyAsync(sender, message, notice, null, cancellationToken);
+        }
+
+        if (_runtimeOperations is null)
+        {
+            await RunAsync(cancellationToken);
+        }
+        else if (!_runtimeOperations.TryStart(RunAsync))
+        {
+            await ReplyAsync(sender, message, "A CLI operation is already running. Wait for its result.", null, cancellationToken);
+        }
     }
 
     private async Task HandleRepositorySummaryAsync(
@@ -789,7 +876,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     private string BuildRepositoryModeProjectMessage()
         => $"This bot is in repository mode and is bound to {_repositoryDisplayLabel ?? CodexTextFormatting.ResolveProjectName(_configuredRepositoryPath)}. Project switching is disabled. Use /repo to inspect the repository or /home to return to the repository home.";
 
-    private async Task HandleProjectsAsync(TelegramInboundMessage message, ITelegramBotMessageSender sender, CancellationToken cancellationToken)
+    private async Task HandleProjectsAsync(TelegramInboundMessage message, ITelegramBotMessageSender sender, CancellationToken cancellationToken, int page = 0)
     {
         if (IsRepositoryMode)
         {
@@ -799,7 +886,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
 
         IReadOnlyList<ProjectChoice> projects = await ListProjectChoicesAsync(cancellationToken).ConfigureAwait(false);
         string? activeProject = await _stateStore.GetActiveProjectWorkingDirectoryAsync(message.ConversationScope, cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, FormatProjects(projects, activeProject), BuildProjectButtons(projects), cancellationToken).ConfigureAwait(false);
+        await ShowProjectsAsync(message, sender, projects, activeProject, cancellationToken, page);
     }
 
     private async Task HandleNavigationAsync(TelegramInboundMessage message, string arguments, ITelegramBotMessageSender sender, CancellationToken cancellationToken)
@@ -813,6 +900,9 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
 
         switch (target)
         {
+            case "home":
+                await HandleHomeAsync(message, sender, cancellationToken);
+                return;
             case "projects":
                 if (IsRepositoryMode)
                 {
@@ -836,8 +926,20 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             case "new":
                 await HandleTopicNewFromMenuAsync(message, sender, cancellationToken).ConfigureAwait(false);
                 return;
+            case "settings":
+                await ShowSettingsAsync(message, sender, cancellationToken);
+                return;
+            case "sync" when IsRuntimeOperator(message):
+                await PreviewMenuSyncAsync(message, sender, cancellationToken);
+                return;
+            case "usage":
+                await HandleUsageAsync(message, sender, cancellationToken);
+                return;
+            case "status":
+                await HandleStatusAsync(message, "", sender, cancellationToken);
+                return;
             case "help":
-                await ReplyAsync(sender, message, BuildHelpText(), null, cancellationToken).ConfigureAwait(false);
+                await ShowHelpAsync(message, "", sender, cancellationToken);
                 return;
             default:
                 await ReplyAsync(sender, message, "Unsupported navigation action.", null, cancellationToken).ConfigureAwait(false);
@@ -953,7 +1055,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         CodexProjectCatalogRecord project = await _projectCatalogStore.AddAsync(validation.NormalizedPath, cancellationToken).ConfigureAwait(false);
         ProjectChoice choice = ToProjectChoice(project);
         await _stateStore.SetActiveProjectWorkingDirectoryAsync(message.ConversationScope, choice.WorkingDirectory, cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, BuildSelectedProjectReply("Added and selected", choice), null, cancellationToken).ConfigureAwait(false);
+        await ReplyAsync(sender, message, BuildSelectedProjectReply("Added and selected", choice), [[new("New session", "new:_")]], cancellationToken).ConfigureAwait(false);
     }
 
     private async Task HandleProjectSelectAsync(
@@ -977,7 +1079,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
 
         await _stateStore.SetActiveProjectWorkingDirectoryAsync(message.ConversationScope, resolved.Project.WorkingDirectory, cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, BuildSelectedProjectReply("Selected", resolved.Project), null, cancellationToken).ConfigureAwait(false);
+        await ReplyAsync(sender, message, BuildSelectedProjectReply("Selected", resolved.Project), [[new("New session", "new:_")]], cancellationToken).ConfigureAwait(false);
     }
 
     private async Task HandleProjectCurrentAsync(TelegramInboundMessage message, ITelegramBotMessageSender sender, CancellationToken cancellationToken)
@@ -1165,21 +1267,20 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task HandleSessionsAsync(TelegramInboundMessage message, ITelegramBotMessageSender sender, CancellationToken cancellationToken)
+    private async Task HandleSessionsAsync(TelegramInboundMessage message, ITelegramBotMessageSender sender, CancellationToken cancellationToken, int page = 0, SessionListRequest? request = null)
     {
         string? activeSessionId = await _stateStore.GetActiveSessionIdAsync(message.ConversationScope, cancellationToken).ConfigureAwait(false);
         IReadOnlyCollection<string> trackedSessionIds = await _stateStore.GetTrackedSessionIdsAsync(cancellationToken).ConfigureAwait(false);
-        IReadOnlyCollection<CodexSessionSummary> sessions = await _sessionManager.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
+        request ??= ParseSessionListRequest(_parser.Parse(message.Text).Arguments);
+        IReadOnlyCollection<CodexSessionSummary> sessions = request.IncludeAll
+            ? await _sessionManager.ListSessionsAsync(cancellationToken)
+            : await _sessionManager.ListManagedSessionsAsync(trackedSessionIds, activeSessionId, cancellationToken);
         if (IsRepositoryMode)
         {
             sessions = sessions.Where(IsSessionInConfiguredRepository).ToArray();
-            trackedSessionIds = trackedSessionIds
-                .Where(id => sessions.Any(session => string.Equals(session.Id, id, StringComparison.OrdinalIgnoreCase)))
-                .ToArray();
         }
-        SessionListRequest request = ParseSessionListRequest(_parser.Parse(message.Text).Arguments);
         SessionListView view = BuildSessionListView(sessions, activeSessionId, trackedSessionIds, request);
-        await ReplyAsync(sender, message, FormatSessions(view), BuildSessionButtons(view.Sessions), cancellationToken).ConfigureAwait(false);
+        await ShowSessionsAsync(message, sender, view, cancellationToken, page);
     }
 
     private async Task HandleTopicNewFromMenuAsync(TelegramInboundMessage message, ITelegramBotMessageSender sender, CancellationToken cancellationToken)
@@ -1325,9 +1426,9 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
         if (operation is "drain" or "resume")
         {
-            if (!IsPrivateChat(message))
+            if (!IsRuntimeOperator(message))
             {
-                await ReplyAsync(sender, message, "Worker drain/resume is available only from an authorized private chat.", null, cancellationToken).ConfigureAwait(false);
+                await ReplyAsync(sender, message, "Worker drain/resume is available only to the designated operator in private chat.", null, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -1380,9 +1481,9 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             return;
         }
 
-        if (!IsPrivateChat(message))
+        if (!IsRuntimeOperator(message))
         {
-            await ReplyAsync(sender, message, "Worker updates are available only from an authorized private chat.", null, cancellationToken).ConfigureAwait(false);
+            await ReplyAsync(sender, message, "Worker updates are available only to the designated operator in private chat.", null, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -1404,9 +1505,9 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             return;
         }
 
-        if (!IsPrivateChat(message))
+        if (!IsRuntimeOperator(message))
         {
-            await ReplyAsync(sender, message, "Host updates are available only from an authorized private chat.", null, cancellationToken).ConfigureAwait(false);
+            await ReplyAsync(sender, message, "Host updates are available only to the designated operator in private chat.", null, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -1981,16 +2082,18 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         ProjectChoice? project = null;
         if (!IsRepositoryMode)
         {
-            ResolvedProject resolvedProject = await ResolveActiveProjectAsync(message.ConversationScope, cancellationToken).ConfigureAwait(false);
+            ResolvedProject resolvedProject = await ResolveActiveProjectAsync(message.ConversationScope, cancellationToken, IsRuntimeOperator(message)).ConfigureAwait(false);
             if (resolvedProject.Project is null)
             {
-                await ReplyAsync(sender, message, resolvedProject.Message, null, cancellationToken).ConfigureAwait(false);
+                await ReplyAsync(sender, message, resolvedProject.Message,
+                    [[new("Projects", "nav:projects"), new("Home", "nav:home")]], cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
                 return;
             }
 
             project = resolvedProject.Project;
         }
 
+        Task<string?> usage = TryBuildStatusAccountUsageSummaryAsync(cancellationToken);
         string sessionName = string.IsNullOrWhiteSpace(arguments)
             ? IsRepositoryMode
                 ? BuildDefaultSessionNameForWorkingDirectory(_configuredRepositoryPath)
@@ -2001,9 +2104,9 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             sessionName,
             IsRepositoryMode ? _configuredRepositoryPath : project!.WorkingDirectory,
             cancellationToken).ConfigureAwait(false);
-        CodexSessionModelSettings settings = await _sessionManager.GetModelSettingsAsync(session.Id, cancellationToken).ConfigureAwait(false);
-        string? usageSummary = await TryBuildAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, BuildSelectedSessionReply("Created and selected", session, settings, usageSummary: usageSummary), BuildSessionButtons([session], includeUse: false), cancellationToken).ConfigureAwait(false);
+        CodexSessionModelSettings settings = await _sessionManager.GetModelSettingsAsync(session, cancellationToken).ConfigureAwait(false);
+        string? usageSummary = await usage.ConfigureAwait(false);
+        await ReplyAsync(sender, message, BuildSelectedSessionReply("Created and selected", session, settings, usageSummary: usageSummary), null, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task HandleUseAsync(TelegramInboundMessage message, string arguments, ITelegramBotMessageSender sender, CancellationToken cancellationToken)
@@ -2019,7 +2122,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         _followRegistry.FollowThread(message.ConversationScope, resolved.Session.Id);
         CodexSessionModelSettings settings = await GetModelSettingsForSessionAsync(resolved.Session, message.UserId, cancellationToken).ConfigureAwait(false);
         string? usageSummary = await TryBuildAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, BuildSelectedSessionReply("Selected", resolved.Session, settings, usageSummary: usageSummary), BuildSessionButtons([resolved.Session], includeUse: false), cancellationToken).ConfigureAwait(false);
+        await ReplyAsync(sender, message, BuildSelectedSessionReply("Selected", resolved.Session, settings, usageSummary: usageSummary), null, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task HandleSendCommandAsync(TelegramInboundMessage message, string arguments, ITelegramBotMessageSender sender, CancellationToken cancellationToken)
@@ -2059,7 +2162,8 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
     }
 
-    private async Task SendToActiveSessionAsync(TelegramInboundMessage message, string? text, ITelegramBotMessageSender sender, CancellationToken cancellationToken)
+    private async Task SendToActiveSessionAsync(TelegramInboundMessage message, string? text, ITelegramBotMessageSender sender,
+        CancellationToken cancellationToken, CodexSessionSummary? selectedSession = null)
     {
         bool hasAttachments = message.Attachments is { Count: > 0 };
         if (string.IsNullOrWhiteSpace(text) && !hasAttachments)
@@ -2071,7 +2175,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         bool retainAttachments = false;
         try
         {
-            CodexSessionSummary session = await ResolveOrCreateChatSessionAsync(message, cancellationToken).ConfigureAwait(false);
+            CodexSessionSummary session = selectedSession ?? await ResolveOrCreateChatSessionAsync(message, cancellationToken).ConfigureAwait(false);
             _logger.LogDebug(
                 "Resolved Telegram chat {ChatId} topic {MessageThreadId} to session {SessionId} ({SessionName}) for message dispatch.",
                 message.ChatId,
@@ -2116,7 +2220,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                         }),
                     cancellationToken).ConfigureAwait(false);
                 string? usageSummary = await TryBuildAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
-                await ReplyAsync(sender, message, "Updated model settings:" + Environment.NewLine + FormatModelSettings(settings, usageSummary), null, cancellationToken).ConfigureAwait(false);
+                await ReplyAsync(sender, message, "Model updated" + Environment.NewLine + FormatModelSettings(settings, usageSummary), null, cancellationToken).ConfigureAwait(false);
 
                 if (string.IsNullOrWhiteSpace(modelControl.RemainingText) && !hasAttachments)
                 {
@@ -2271,20 +2375,20 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                     SourceMessageId: message.SourceMessageId,
                     UserId: message.UserId,
                     Direction: "inbound",
-                    Error: exception.Message),
+                    Error: CodexTextFormatting.RuntimeError(exception.Message)),
                 cancellationToken).ConfigureAwait(false);
             _logger.LogError(exception, "Audio transcription failed for Telegram user {UserId} in chat {ChatId}.", message.UserId, message.ChatId);
             bool editedFailure = progressMessageId is int failedMessageId
                 && await sender.TryEditTextMessageAsync(
                     message.ConversationScope,
                     failedMessageId,
-                    $"🎙️ Audio transcription failed: {exception.Message}",
+                    $"🎙️ Audio transcription failed: {CodexTextFormatting.RuntimeError(exception.Message)}",
                     null,
                     cancellationToken,
                     new TelegramDebugMessageContext("telegram.voice.transcription", traceId)).ConfigureAwait(false);
             if (!editedFailure)
             {
-                await ReplyAsync(sender, message, $"Audio transcription failed: {exception.Message}", null, cancellationToken).ConfigureAwait(false);
+                await ReplyAsync(sender, message, $"Audio transcription failed: {CodexTextFormatting.RuntimeError(exception.Message)}", null, cancellationToken).ConfigureAwait(false);
             }
 
             return;
@@ -2332,7 +2436,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             Attachments = null,
             TraceId = traceId,
         };
-        if (await TryCaptureInputBundleAsync(transcriptMessage, transcript, hasMedia: true, "voice transcript", sender, cancellationToken).ConfigureAwait(false))
+        if (await TryHandleDraftOrIdleTextAsync(transcriptMessage, transcript, hasMedia: true, "voice transcript", sender, cancellationToken).ConfigureAwait(false))
         {
             return;
         }
@@ -2364,7 +2468,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     private async Task<bool> HasOpenInputBundleAsync(TelegramInboundMessage message, CancellationToken cancellationToken)
         => await _inputBundleStore.TryGetOpenBundleAsync(message.ConversationScope, message.UserId, cancellationToken).ConfigureAwait(false) is not null;
 
-    private async Task<bool> TryCaptureInputBundleAsync(
+    private async Task<bool> TryHandleDraftOrIdleTextAsync(
         TelegramInboundMessage message,
         string? text,
         bool hasMedia,
@@ -2373,12 +2477,13 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         CancellationToken cancellationToken)
     {
         TelegramInputBundle? existing = await _inputBundleStore.TryGetOpenBundleAsync(message.ConversationScope, message.UserId, cancellationToken).ConfigureAwait(false);
+        TelegramInputCaptureMode captureMode = InputMode(message);
         // Large pasted prompts often arrive as multiple Telegram messages; keep the first chunk in a bundle.
         bool shouldHoldLargePlainText = existing is null
             && !string.IsNullOrWhiteSpace(text)
             && text.Length >= _options.MaxTelegramMessageLength;
         if (existing is null
-            && _inputOptions.DefaultCaptureMode == TelegramInputCaptureMode.ImmediateText
+            && captureMode == TelegramInputCaptureMode.ImmediateText
             && !shouldHoldLargePlainText)
         {
             return false;
@@ -2392,12 +2497,14 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         bool hasInFlightWork = hasSteerableTurn || shouldQueueForLater;
 
         bool shouldCapture = existing is not null
-            || _inputOptions.DefaultCaptureMode == TelegramInputCaptureMode.BundleAlways
-            || (_inputOptions.DefaultCaptureMode == TelegramInputCaptureMode.BundleWhenActiveOrMedia && (hasInFlightWork || hasMedia))
+            || captureMode == TelegramInputCaptureMode.BundleAlways
+            || (captureMode == TelegramInputCaptureMode.BundleWhenActiveOrMedia && (hasInFlightWork || hasMedia))
             || shouldHoldLargePlainText;
         if (!shouldCapture)
         {
-            return false;
+            // Keep the session that passed the idle check and avoid resolving it twice.
+            await SendToActiveSessionAsync(message, text, sender, cancellationToken, session).ConfigureAwait(false);
+            return true;
         }
 
         IReadOnlyList<TelegramAttachmentDescriptor>? durableAttachments = await _attachmentStore.PersistAsync(
@@ -2405,6 +2512,10 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             deleteSource: true,
             cancellationToken).ConfigureAwait(false);
         string traceId = existing?.TraceId ?? message.TraceId ?? _traceStore.CreateTraceId();
+        string prompt = BuildCodexInputText(message, text);
+        string reply = text?.Trim() ?? string.Empty;
+        // Never search for a separator inside quoted messages. They can contain the same text.
+        int previewStart = prompt.EndsWith(reply, StringComparison.Ordinal) ? prompt.Length - reply.Length : prompt.Length;
         await _traceStore.RecordAsync(
             new TelegramDebugTraceEvent(
                 traceId,
@@ -2419,7 +2530,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 TextLength: text?.Length ?? 0,
                 AttachmentCount: durableAttachments?.Count ?? 0,
                 Metadata: BuildInputTraceMetadata(textSource, durableAttachments),
-                TextBody: BuildCodexInputText(message, text)),
+                TextBody: prompt),
             cancellationToken).ConfigureAwait(false);
 
         TelegramInputBundle bundle = await _inputBundleStore.AppendAsync(
@@ -2431,12 +2542,13 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 hasSteerableTurn
                     ? TelegramInputBundleIntent.SteerCurrentTurn
                     : shouldQueueForLater ? TelegramInputBundleIntent.QueueNext : TelegramInputBundleIntent.SendNow,
-                BuildCodexInputText(message, text),
+                prompt,
                 textSource,
                 durableAttachments,
                 message.SourceMessageId,
                 traceId,
-                message.SourceMessageIds),
+                message.SourceMessageIds,
+                PreviewStart: previewStart),
             cancellationToken).ConfigureAwait(false);
         await _traceStore.RecordAsync(
             new TelegramDebugTraceEvent(
@@ -2485,6 +2597,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         TelegramInputBundle? bundle = (await _inputBundleStore.ListAsync(null, cancellationToken).ConfigureAwait(false))
             .Where(candidate => candidate.Status == TelegramInputBundleStatus.Capturing
                 && candidate.HasContent
+                && !candidate.ManualDispatchOnly
                 && candidate.UpdatedAt <= cutoff)
             .OrderBy(candidate => candidate.UpdatedAt)
             .ThenBy(candidate => candidate.Id, StringComparer.OrdinalIgnoreCase)
@@ -2498,6 +2611,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         if (latest is null
             || latest.Status != TelegramInputBundleStatus.Capturing
             || !latest.HasContent
+            || latest.ManualDispatchOnly
             || latest.UpdatedAt > cutoff)
         {
             return false;
@@ -2691,6 +2805,12 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         TelegramInputBundle bundle,
         CancellationToken cancellationToken)
     {
+        if (bundle.Status != TelegramInputBundleStatus.Capturing)
+        {
+            // A terminal or submitted card has no actions and must remain editable if the session is offline.
+            return new(false, false, false);
+        }
+
         CodexSessionSummary? session = string.IsNullOrWhiteSpace(bundle.SessionId)
             ? null
             : await _sessionManager.GetSessionAsync(bundle.SessionId, cancellationToken).ConfigureAwait(false);
@@ -2854,17 +2974,19 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             {
                 _ = ObserveSlowTelegramSendAsync(sendTask, message, session, trimmed, sender, typingRegistration, planMode, supervisionRunId);
                 typingRegistration = null;
-                await _turnOutputRelay.RepostLiveCardAsync(
-                    session.Id,
-                    message.ConversationScope,
-                    planMode ? "Waiting for Plan mode events." : "Waiting for Codex events.",
-                    CancellationToken.None).ConfigureAwait(false);
+                // The observer owns the typing registration until the start resolves.
+                // Avoid pushing a working card off-screen with a second notice.
+                TelegramOutputPresentationMode mode = _outputModeState.CurrentMode;
+                if (mode == TelegramOutputPresentationMode.FinalOnly
+                    || (mode == TelegramOutputPresentationMode.LiveCard && await _turnOutputRelay.RepostLiveCardAsync(
+                        session.Id, message.ConversationScope, "Waiting for the session to start.", CancellationToken.None).ConfigureAwait(false)))
+                {
+                    return true;
+                }
                 await ReplyAsync(
                     sender,
                     message.ConversationScope,
-                    planMode
-                        ? $"Starting Plan mode turn for {session.Name}. This is taking longer than usual, but live updates will stream here when Codex begins."
-                        : $"Starting turn for {session.Name}. This is taking longer than usual, but live updates will stream here when Codex begins.",
+                    $"Still starting · {CardLabel(session.Name)}\nYou don’t need to resend your request.",
                     BuildSessionButtons([session], includeUse: false),
                     cancellationToken).ConfigureAwait(false);
                 return true;
@@ -3038,16 +3160,10 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
 
     private void RegisterTurnReactionTarget(TelegramInboundMessage message, CodexThreadExecutionVm execution)
     {
-        if (!message.SourceMessageId.HasValue)
+        if (ReactionTarget(message) is int id)
         {
-            return;
+            _turnReactionRegistry.Register(execution.ThreadId, execution.TurnId, message.ConversationScope, id);
         }
-
-        _turnReactionRegistry.Register(
-            execution.ThreadId,
-            execution.TurnId,
-            message.ConversationScope,
-            message.SourceMessageId.Value);
     }
 
     private async Task ObserveSlowTelegramSendAsync(
@@ -3103,7 +3219,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             await ReplyAsync(
                 sender,
                 message.ConversationScope,
-                $"Message for {session.Name} failed to start: {exception.Message}",
+                $"Message for {session.Name} failed to start: {CodexTextFormatting.RuntimeError(exception.Message)}",
                 BuildSessionButtons([session], includeUse: false),
                 CancellationToken.None).ConfigureAwait(false);
         }
@@ -3143,7 +3259,8 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 planMode,
                 traceId,
                 message.CommandId,
-                supervisionRunId),
+                supervisionRunId)
+            { SourceMessageId = ReactionTarget(message) },
             cancellationToken).ConfigureAwait(false);
         await _traceStore.RecordAsync(
             new TelegramDebugTraceEvent(
@@ -3307,6 +3424,11 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     {
         string[] parts = SplitArguments(arguments, 2);
         string command = parts.FirstOrDefault() ?? "mode";
+        if (!IsRuntimeOperator(message))
+        {
+            await ReplyAsync(sender, message, $"Reply style · {ReplyStyle(_outputModeState.CurrentMode)}\n\nOnly the operator can change replies for all chats. Use a private chat with the bot.", null, cancellationToken);
+            return;
+        }
         if (command.Equals("mode", StringComparison.OrdinalIgnoreCase))
         {
             if (parts.Length < 2)
@@ -3320,7 +3442,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 || parts[1].Equals("default", StringComparison.OrdinalIgnoreCase))
             {
                 _outputModeState.ClearRuntimeMode();
-                await ReplyAsync(sender, message, FormatOutputModeStatus("Output mode reset to configuration."), BuildOutputModeButtons(), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
+                await ReplyAsync(sender, message, FormatOutputModeStatus(), BuildOutputModeButtons(), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
                 return;
             }
 
@@ -3331,7 +3453,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             }
 
             _outputModeState.SetRuntimeMode(mode);
-            await ReplyAsync(sender, message, FormatOutputModeStatus($"Output mode set to {mode}."), BuildOutputModeButtons(), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
+            await ReplyAsync(sender, message, FormatOutputModeStatus(), BuildOutputModeButtons(), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
             return;
         }
 
@@ -3463,7 +3585,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 message.ChatId,
                 message.MessageThreadId,
                 resolved.Session.Id);
-            await ReplyAsync(sender, message, $"Steer failed for {resolved.Session.Name}: {exception.Message}", BuildSessionButtons([resolved.Session], includeUse: false), cancellationToken).ConfigureAwait(false);
+            await ReplyAsync(sender, message, $"Steer failed for {resolved.Session.Name}: {CodexTextFormatting.RuntimeError(exception.Message)}", BuildSessionButtons([resolved.Session], includeUse: false), cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -3495,7 +3617,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             await ReplyAsync(
                 sender,
                 message.ConversationScope,
-                $"Steer failed for {session.Name}: {exception.Message}",
+                $"Steer failed for {session.Name}: {CodexTextFormatting.RuntimeError(exception.Message)}",
                 BuildSessionButtons([session], includeUse: false),
                 CancellationToken.None).ConfigureAwait(false);
         }
@@ -3577,10 +3699,10 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         if (string.IsNullOrWhiteSpace(arguments))
         {
             CodexSessionModelSettings current = remoteTask is null
-                ? await _sessionManager.GetModelSettingsAsync(resolved.Session.Id, cancellationToken).ConfigureAwait(false)
+                ? await _sessionManager.GetModelSettingsAsync(resolved.Session, cancellationToken).ConfigureAwait(false)
                 : await _remoteSessionSettingsRelay!.GetModelSettingsAsync(remoteTask, message.UserId, cancellationToken).ConfigureAwait(false);
             string? usageSummary = await TryBuildAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, message, "Model settings:" + Environment.NewLine + FormatModelSettings(current, usageSummary), BuildModelSelectionButtons(current), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
+            await ReplyAsync(sender, message, "Model" + Environment.NewLine + FormatModelSettings(current, usageSummary), BuildModelSelectionButtons(current), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
             return;
         }
 
@@ -3606,7 +3728,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                     modelControl.ReasoningEffort,
                     cancellationToken).ConfigureAwait(false);
             string? usageSummary = await TryBuildAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, message, "Updated model settings:" + Environment.NewLine + FormatModelSettings(settings, usageSummary), BuildSessionButtons([resolved.Session], includeUse: false), cancellationToken).ConfigureAwait(false);
+            await ReplyAsync(sender, message, "Model updated" + Environment.NewLine + FormatModelSettings(settings, usageSummary), BuildSessionButtons([resolved.Session], includeUse: false), cancellationToken).ConfigureAwait(false);
         }
         catch (ArgumentException exception)
         {
@@ -3633,10 +3755,10 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             }
 
             CodexSessionModelSettings current = remoteTask is null
-                ? await _sessionManager.GetModelSettingsAsync(resolved.Session.Id, cancellationToken).ConfigureAwait(false)
+                ? await _sessionManager.GetModelSettingsAsync(resolved.Session, cancellationToken).ConfigureAwait(false)
                 : await _remoteSessionSettingsRelay!.GetModelSettingsAsync(remoteTask, message.UserId, cancellationToken).ConfigureAwait(false);
             string? usageSummary = await TryBuildAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, message, "Thinking settings:" + Environment.NewLine + FormatModelSettings(current, usageSummary), BuildThinkingSelectionButtons(current), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
+            await ReplyAsync(sender, message, "Thinking" + Environment.NewLine + FormatModelSettings(current, usageSummary), BuildThinkingSelectionButtons(current), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
             return;
         }
 
@@ -3752,10 +3874,10 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
 
         CodexSessionModelSettings settings = remoteTask is null
-            ? await _sessionManager.GetModelSettingsAsync(resolved.Session.Id, cancellationToken).ConfigureAwait(false)
+            ? await _sessionManager.GetModelSettingsAsync(resolved.Session, cancellationToken).ConfigureAwait(false)
             : await _remoteSessionSettingsRelay!.GetModelSettingsAsync(remoteTask, message.UserId, cancellationToken).ConfigureAwait(false);
         string? usageSummary = await TryBuildAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, "Model settings:" + Environment.NewLine + FormatModelSettings(settings, usageSummary), BuildModelSelectionButtons(settings), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
+        await ReplyAsync(sender, message, "Model" + Environment.NewLine + FormatModelSettings(settings, usageSummary), BuildModelSelectionButtons(settings), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
     }
 
     private async Task HandleModelSelectionAsync(
@@ -3790,7 +3912,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         if (int.TryParse(model, NumberStyles.Integer, CultureInfo.InvariantCulture, out int modelIndex))
         {
             CodexSessionModelSettings current = remoteTask is null
-                ? await _sessionManager.GetModelSettingsAsync(resolved.Session.Id, cancellationToken).ConfigureAwait(false)
+                ? await _sessionManager.GetModelSettingsAsync(resolved.Session, cancellationToken).ConfigureAwait(false)
                 : await _remoteSessionSettingsRelay!.GetModelSettingsAsync(remoteTask, message.UserId, cancellationToken).ConfigureAwait(false);
             if (modelIndex < 0 || modelIndex >= current.AvailableModels.Count)
             {
@@ -3805,7 +3927,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             ? await _sessionManager.UpdateModelSettingsAsync(resolved.Session.Id, model, null, cancellationToken).ConfigureAwait(false)
             : await _remoteSessionSettingsRelay!.UpdateModelSettingsAsync(remoteTask, message.UserId, model, null, cancellationToken).ConfigureAwait(false);
         string? usageSummary = await TryBuildAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, "Model settings:" + Environment.NewLine + FormatModelSettings(settings, usageSummary), BuildModelSelectionButtons(settings), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
+        await ReplyAsync(sender, message, "Model" + Environment.NewLine + FormatModelSettings(settings, usageSummary), BuildModelSelectionButtons(settings), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
     }
 
     private async Task HandleThinkingMenuAsync(
@@ -3832,10 +3954,10 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
 
         CodexSessionModelSettings settings = remoteTask is null
-            ? await _sessionManager.GetModelSettingsAsync(resolved.Session.Id, cancellationToken).ConfigureAwait(false)
+            ? await _sessionManager.GetModelSettingsAsync(resolved.Session, cancellationToken).ConfigureAwait(false)
             : await _remoteSessionSettingsRelay!.GetModelSettingsAsync(remoteTask, message.UserId, cancellationToken).ConfigureAwait(false);
         string? usageSummary = await TryBuildAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, "Thinking settings:" + Environment.NewLine + FormatModelSettings(settings, usageSummary), BuildThinkingSelectionButtons(settings), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
+        await ReplyAsync(sender, message, "Thinking" + Environment.NewLine + FormatModelSettings(settings, usageSummary), BuildThinkingSelectionButtons(settings), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
     }
 
     private async Task HandleThinkingSelectionAsync(
@@ -3870,7 +3992,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             ? await _sessionManager.UpdateModelSettingsAsync(resolved.Session.Id, null, parts[1], cancellationToken).ConfigureAwait(false)
             : await _remoteSessionSettingsRelay!.UpdateModelSettingsAsync(remoteTask, message.UserId, null, parts[1], cancellationToken).ConfigureAwait(false);
         string? usageSummary = await TryBuildAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, "Thinking settings:" + Environment.NewLine + FormatModelSettings(settings, usageSummary), BuildThinkingSelectionButtons(settings), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
+        await ReplyAsync(sender, message, "Thinking" + Environment.NewLine + FormatModelSettings(settings, usageSummary), BuildThinkingSelectionButtons(settings), cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
     }
 
     private async Task HandleStatusAsync(TelegramInboundMessage message, string arguments, ITelegramBotMessageSender sender, CancellationToken cancellationToken)
@@ -3887,9 +4009,11 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             return;
         }
 
+        Task<string?> usage = TryBuildStatusAccountUsageSummaryAsync(cancellationToken);
         CodexSessionModelSettings settings = await GetModelSettingsForSessionAsync(resolved.Session, message.UserId, cancellationToken).ConfigureAwait(false);
-        string? usageSummary = await TryBuildStatusAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
+        string? usageSummary = await usage.ConfigureAwait(false);
         TelegramSessionStatusCard statusCard = await FormatSessionStatusCardAsync(resolved.Session, settings, usageSummary, message.ConversationScope, cancellationToken).ConfigureAwait(false);
+        statusCard = await AddPanelControlsAsync(message, resolved.Session.Id, statusCard, cancellationToken);
         await ReplyAsync(sender, message, statusCard.Text, statusCard.Buttons, cancellationToken, includeNavigationButtons: false).ConfigureAwait(false);
     }
 
@@ -4057,6 +4181,10 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             CodexAccountUsageVm usage = await _accountUsageService.GetUsageAsync(cancellationToken).ConfigureAwait(false);
             await ReplyAsync(sender, message, FormatAccountUsage(usage), null, cancellationToken).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            await ReplyAsync(sender, message, "Usage lookup timed out. Retry /usage or check /runtime.", null, cancellationToken);
+        }
         catch (FileNotFoundException exception)
         {
             _logger.LogWarning(exception, "Codex usage lookup failed because the Codex executable was not found.");
@@ -4098,6 +4226,14 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         {
             bool includeAll = parts.Length > 1 && IsAllQueueSelector(parts[1]);
             await ReplyWithQueueListAsync(message, sender, includeAll, null, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (parts.Length == 1 && parts[0].ToLowerInvariant() is "pause" or "resume" && IsPrivateChat(message))
+        {
+            bool pause = parts[0].Equals("pause", StringComparison.OrdinalIgnoreCase);
+            await _stateStore.SetQueuePausedAsync(message.ConversationScope, pause, cancellationToken);
+            await ReplyWithQueueListAsync(message, sender, false, pause ? "Paused pending work. Active sends continue." : "Queue resumed. Uncertain sends still need review.", cancellationToken);
             return;
         }
 
@@ -4249,7 +4385,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             return;
         }
 
-        await sender.AnswerCallbackQueryAsync(callbackQueryId, "Sending bundle.", cancellationToken).ConfigureAwait(false);
+        await sender.AnswerCallbackQueryAsync(callbackQueryId, "Sending draft.", cancellationToken).ConfigureAwait(false);
         bundle = await TrySetBundleIntentForDispatchAsync(message, bundle, TelegramInputBundleIntent.SendNow, sender, cancellationToken).ConfigureAwait(false);
         if (bundle is null)
         {
@@ -4310,7 +4446,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             return;
         }
 
-        await sender.AnswerCallbackQueryAsync(callbackQueryId, "Queued for next turn.", cancellationToken).ConfigureAwait(false);
+        await sender.AnswerCallbackQueryAsync(callbackQueryId, "Adding to queue.", cancellationToken).ConfigureAwait(false);
         bundle = await TrySetBundleIntentForDispatchAsync(message, bundle, TelegramInputBundleIntent.QueueNext, sender, cancellationToken).ConfigureAwait(false);
         if (bundle is null)
         {
@@ -4380,8 +4516,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 TelegramInputBundleIntent.SendNow,
                 cancellationToken).ConfigureAwait(false);
             bundle = updated ?? bundle;
-            await sender.AnswerCallbackQueryAsync(callbackQueryId, "Turn finished.", cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, message, "That turn has finished. I refreshed the bundle; use Send now or Queue next.", null, cancellationToken).ConfigureAwait(false);
+            await sender.AnswerCallbackQueryAsync(callbackQueryId, "That turn finished. Check the updated draft.", cancellationToken).ConfigureAwait(false);
             await PublishInputBundleCardAsync(
                 bundle,
                 await BuildInputBundleCardContextAsync(bundle, cancellationToken).ConfigureAwait(false),
@@ -4392,8 +4527,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
 
         if (!textOnly && bundle.Attachments.Count > 0 && !_inputOptions.AllowAttachmentSteering)
         {
-            await sender.AnswerCallbackQueryAsync(callbackQueryId, "Attachment steering is not supported.", cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, message, "Attachment steering is not supported; queue the full bundle or steer text only.", null, cancellationToken).ConfigureAwait(false);
+            await sender.AnswerCallbackQueryAsync(callbackQueryId, "Queue files for the next turn.", cancellationToken).ConfigureAwait(false);
             await PublishInputBundleCardAsync(
                 bundle,
                 await BuildInputBundleCardContextAsync(bundle, cancellationToken).ConfigureAwait(false),
@@ -4402,10 +4536,9 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             return;
         }
 
-        if (textOnly && string.IsNullOrWhiteSpace(bundle.CombinedText))
+        if (textOnly && !bundle.TextParts.Any(part => !string.IsNullOrWhiteSpace(part.PreviewText)))
         {
-            await sender.AnswerCallbackQueryAsync(callbackQueryId, "No text to steer.", cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, message, "This bundle has no text or transcript to steer. Queue the full bundle or add text first.", null, cancellationToken).ConfigureAwait(false);
+            await sender.AnswerCallbackQueryAsync(callbackQueryId, "Add a message first or queue the files.", cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -4470,9 +4603,11 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 await ReplyAsync(
                     sender,
                     message.ConversationScope,
-                    $"Steering the input bundle for {session.Name} is taking longer than usual. I will report success or failure when Codex accepts it.",
-                    BuildSessionButtons([session], includeUse: false),
-                    cancellationToken).ConfigureAwait(false);
+                    "Still waiting for the session to accept your message. Check the draft for the result.",
+                    null,
+                    cancellationToken,
+                    includeNavigationButtons: false,
+                    editMessageId: null).ConfigureAwait(false);
                 return;
             }
 
@@ -4498,6 +4633,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         try
         {
             await steerTask.ConfigureAwait(false);
+            await CompleteBundleSteerSuccessAsync(message, bundle, session, textOnly, sender, CancellationToken.None).ConfigureAwait(false);
             await _traceStore.RecordAsync(
                 new TelegramDebugTraceEvent(
                     bundle.TraceId,
@@ -4513,7 +4649,11 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                     TextLength: bundle.CombinedText.Length,
                     AttachmentCount: bundle.Attachments.Count),
                 CancellationToken.None).ConfigureAwait(false);
-            await CompleteBundleSteerSuccessAsync(message, bundle, session, textOnly, sender, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (steerTask.IsCompletedSuccessfully)
+        {
+            // A card or trace failure after acceptance must never reopen the submitted text for retry.
+            _logger.LogError(exception, "Could not finish updating an accepted steer for draft {BundleId}.", bundle.Id);
         }
         catch (Exception exception)
         {
@@ -4538,15 +4678,30 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     {
         if (textOnly && bundle.Attachments.Count > 0)
         {
-            TelegramInputBundle displayBundle = await _inputBundleStore.TryReopenSubmittedBundleAsync(
+            // Clear the accepted text in the same write that makes the files eligible for dispatch.
+            TelegramInputBundle? displayBundle = await _inputBundleStore.TryUpdateSubmittedBundleAsync(
                 bundle.Id,
                 bundle.UserId,
                 bundle.ConversationScope,
-                cancellationToken).ConfigureAwait(false) ?? bundle;
-            await ReplyAsync(sender, message, "Steered the text. The bundle is still open so the attachments can be queued or cancelled.", null, cancellationToken).ConfigureAwait(false);
+                current => current with
+                {
+                    TextParts = [],
+                    ManualDispatchOnly = true,
+                    Status = TelegramInputBundleStatus.Capturing,
+                    Intent = TelegramInputBundleIntent.QueueNext,
+                    UpdatedAt = DateTimeOffset.UtcNow,
+                },
+                CancellationToken.None).ConfigureAwait(false);
+            if (displayBundle is null)
+            {
+                await ReplyAsync(sender, message, "Text sent. Check the queue before resending any files.", null, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            TelegramInputBundleCardContext context = await BuildInputBundleCardContextAsync(displayBundle, cancellationToken).ConfigureAwait(false);
             await PublishInputBundleCardAsync(
                 displayBundle,
-                await BuildInputBundleCardContextAsync(displayBundle, cancellationToken).ConfigureAwait(false),
+                context with { Notice = "Text sent. The files are still in your draft." },
                 sender,
                 cancellationToken).ConfigureAwait(false);
             return;
@@ -4569,7 +4724,6 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 cancellationToken).ConfigureAwait(false);
         }
         _followRegistry.FollowThread(bundle.ConversationScope, session.Id);
-        await ReplyAsync(sender, message, $"Steered {session.Name} with the input bundle.", BuildSessionButtons([session], includeUse: false), cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<TelegramInputBundle?> TryGetActiveBundleForCallbackAsync(
@@ -4583,15 +4737,13 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         TelegramInputBundle? bundle = await _inputBundleStore.TryGetBundleAsync(callback.BundleId, message.UserId, message.ConversationScope, cancellationToken).ConfigureAwait(false);
         if (bundle is null || bundle.Status != TelegramInputBundleStatus.Capturing)
         {
-            await sender.AnswerCallbackQueryAsync(callbackQueryId, "Bundle is no longer active.", cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, message, "That input bundle was already sent, cancelled, or expired.", null, cancellationToken).ConfigureAwait(false);
+            await sender.AnswerCallbackQueryAsync(callbackQueryId, "Draft is no longer active.", cancellationToken).ConfigureAwait(false);
             return null;
         }
 
         if (IsStaleBundleCallback(message, bundle, callback))
         {
             await sender.AnswerCallbackQueryAsync(callbackQueryId, "Card refreshed.", cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, message, "That input card is stale. I refreshed the current bundle card.", null, cancellationToken).ConfigureAwait(false);
             await PublishInputBundleCardAsync(
                 bundle,
                 await BuildInputBundleCardContextAsync(bundle, cancellationToken).ConfigureAwait(false),
@@ -4642,7 +4794,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             TelegramInputBundleStatus.Cancelled,
             deleteAttachments: true,
             cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, "The bundle target session is no longer available. I cancelled the bundle and removed its temporary attachments.", null, cancellationToken).ConfigureAwait(false);
+        await ReplyAsync(sender, message, "Session unavailable. Draft cancelled and temporary files removed.", null, cancellationToken).ConfigureAwait(false);
         return null;
     }
 
@@ -4658,10 +4810,11 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             message.UserId,
             message.ConversationScope,
             intent,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            expectedRevision: bundle.UpdatedAt).ConfigureAwait(false);
         if (updated is null)
         {
-            await ReplyAsync(sender, message, "That input bundle is already being sent, was already sent, or is no longer active.", null, cancellationToken).ConfigureAwait(false);
+            await ReplyAsync(sender, message, "Draft changed. Check the latest card before trying again.", null, cancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -4747,11 +4900,11 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         ITelegramBotMessageSender sender,
         CancellationToken cancellationToken)
     {
-        TelegramInputBundle displayBundle = await _inputBundleStore.TryReopenSubmittedBundleAsync(
+        TelegramInputBundle? displayBundle = await _inputBundleStore.TryReopenSubmittedBundleAsync(
             bundle.Id,
             bundle.UserId,
             bundle.ConversationScope,
-            cancellationToken).ConfigureAwait(false) ?? bundle;
+            cancellationToken).ConfigureAwait(false);
         await _traceStore.RecordAsync(
             new TelegramDebugTraceEvent(
                 bundle.TraceId,
@@ -4766,12 +4919,18 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 Status: attemptedAction,
                 TextLength: bundle.CombinedText.Length,
                 AttachmentCount: bundle.Attachments.Count,
-                Error: exception.Message),
+                Error: CodexTextFormatting.RuntimeError(exception.Message)),
             cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, $"The input bundle could not be {attemptedAction}. It is still open. Error: {exception.Message}", null, cancellationToken).ConfigureAwait(false);
+        if (displayBundle is null)
+        {
+            await ReplyAsync(sender, message, "I couldn't reopen the draft. Check the session and queue before trying again.", null, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        TelegramInputBundleCardContext context = await BuildInputBundleCardContextAsync(displayBundle, cancellationToken).ConfigureAwait(false);
         await PublishInputBundleCardAsync(
             displayBundle,
-            await BuildInputBundleCardContextAsync(displayBundle, cancellationToken).ConfigureAwait(false),
+            context with { Notice = $"Draft could not be {attemptedAction}. Check /status before retrying." },
             sender,
             cancellationToken).ConfigureAwait(false);
     }
@@ -4789,7 +4948,10 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             return;
         }
 
-        await sender.AnswerCallbackQueryAsync(callbackQueryId, "Send more messages to add to this bundle.", cancellationToken).ConfigureAwait(false);
+        string hint = !bundle.ManualDispatchOnly && _inputOptions.AutoDispatchAfterSeconds > 0
+            ? "Send more here. Each message resets the timer."
+            : "Send another message or file here.";
+        await sender.AnswerCallbackQueryAsync(callbackQueryId, hint, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task HandleBundleCancelCallbackAsync(
@@ -4805,22 +4967,23 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             return;
         }
 
-        TelegramInputBundle? bundle = await _inputBundleStore.TryCompleteBundleAsync(
+        TelegramInputBundle? bundle = await _inputBundleStore.TryCancelAsync(
             active.Id,
             message.UserId,
             message.ConversationScope,
-            TelegramInputBundleIntent.SendNow,
-            TelegramInputBundleStatus.Cancelled,
-            deleteAttachments: true,
             cancellationToken).ConfigureAwait(false);
         if (bundle is null)
         {
-            await sender.AnswerCallbackQueryAsync(callbackQueryId, "Bundle is no longer active.", cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, message, "That input bundle was already sent, cancelled, or expired.", null, cancellationToken).ConfigureAwait(false);
+            await sender.AnswerCallbackQueryAsync(callbackQueryId, "Draft is no longer active.", cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        await sender.AnswerCallbackQueryAsync(callbackQueryId, "Bundle cancelled.", cancellationToken).ConfigureAwait(false);
+        await sender.AnswerCallbackQueryAsync(callbackQueryId, "Draft cancelled.", cancellationToken).ConfigureAwait(false);
+        await PublishInputBundleCardAsync(
+            bundle,
+            await BuildInputBundleCardContextAsync(bundle, cancellationToken).ConfigureAwait(false),
+            sender,
+            cancellationToken).ConfigureAwait(false);
         await _traceStore.RecordAsync(
             new TelegramDebugTraceEvent(
                 bundle.TraceId,
@@ -4833,7 +4996,6 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 BundleId: bundle.Id,
                 Status: "cancelled"),
             cancellationToken).ConfigureAwait(false);
-        await ReplyAsync(sender, message, "Input bundle cancelled. Temporary attachments were removed.", null, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task HandleBundleClearCallbackAsync(
@@ -4856,12 +5018,11 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             cancellationToken).ConfigureAwait(false);
         if (bundle is null)
         {
-            await sender.AnswerCallbackQueryAsync(callbackQueryId, "Bundle is no longer active.", cancellationToken).ConfigureAwait(false);
-            await ReplyAsync(sender, message, "That input bundle was already sent, cancelled, or expired.", null, cancellationToken).ConfigureAwait(false);
+            await sender.AnswerCallbackQueryAsync(callbackQueryId, "Draft is no longer active.", cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        await sender.AnswerCallbackQueryAsync(callbackQueryId, "Bundle cleared.", cancellationToken).ConfigureAwait(false);
+        await sender.AnswerCallbackQueryAsync(callbackQueryId, "Draft cleared.", cancellationToken).ConfigureAwait(false);
         await _traceStore.RecordAsync(
             new TelegramDebugTraceEvent(
                 bundle.TraceId,
@@ -4892,7 +5053,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         TelegramInputBundle? bundle = await _inputBundleStore.TryGetBundleAsync(bundleId, message.UserId, message.ConversationScope, cancellationToken).ConfigureAwait(false);
         if (bundle is null)
         {
-            await ReplyAsync(sender, message, "That input bundle is no longer active. Use /trace latest for recent diagnostics.", null, cancellationToken).ConfigureAwait(false);
+            await ReplyAsync(sender, message, "Draft is no longer active. Use /trace latest for recent diagnostics.", null, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -4914,6 +5075,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             AudioFilePath = null,
             Attachments = bundle.Attachments.ToArray(),
             TraceId = bundle.TraceId,
+            SourceMessageIds = bundle.SourceMessageIds.ToArray(),
         };
 
     private async Task HandleQueueEditCallbackAsync(
@@ -4968,16 +5130,27 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         ITelegramBotMessageSender sender,
         CancellationToken cancellationToken)
     {
-        TelegramQueuedPrompt? removed = await _stateStore.TryRemoveQueuedPromptAsync(promptId, message.UserId, message.ConversationScope, cancellationToken).ConfigureAwait(false);
+        TelegramQueuedPrompt? removed = await _stateStore.ClaimPromptAsync(promptId, message.UserId, message.ConversationScope, cancellationToken).ConfigureAwait(false);
         if (removed is null)
         {
-            await ReplyAsync(sender, message, "That queued item was already sent or removed. Use /queue to refresh.", null, cancellationToken).ConfigureAwait(false);
+            await ReplyAsync(sender, message, "That item is unavailable, paused or awaiting review. Use /queue to refresh.", null, cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        CodexSessionSummary? session = await _sessionManager.GetSessionAsync(removed.SessionId, cancellationToken).ConfigureAwait(false);
+        CodexSessionSummary? session;
+        try
+        {
+            session = await _sessionManager.GetSessionAsync(removed.SessionId, cancellationToken);
+        }
+        catch
+        {
+            await _stateStore.FinishPromptAsync(removed, DispatchOutcome.NotSent);
+            throw;
+        }
+
         if (session is null)
         {
+            await _stateStore.FinishPromptAsync(removed, DispatchOutcome.Accepted);
             TryDeleteAttachments(removed.Attachments);
             await ReplyWithQueueListAsync(
                 message,
@@ -4988,6 +5161,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             return;
         }
 
+        bool observing = false;
         try
         {
             EnsureAttachmentFilesExist(removed.Attachments);
@@ -5008,6 +5182,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             Task completedTask = await Task.WhenAny(steerTask, timeoutTask).ConfigureAwait(false);
             if (!ReferenceEquals(completedTask, steerTask))
             {
+                observing = true;
                 _ = ObserveSlowQueuedPromptSteerAsync(steerTask, removed, session, message, sender);
                 await ReplyWithQueueListAsync(
                     message,
@@ -5019,6 +5194,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             }
 
             await steerTask.ConfigureAwait(false);
+            await _stateStore.FinishPromptAsync(removed, DispatchOutcome.Accepted);
             _followRegistry.FollowThread(removed.ConversationScope, removed.SessionId);
             await ReplyWithQueueListAsync(
                 message,
@@ -5027,15 +5203,15 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 $"Sent queued item {GetShortQueuedPromptId(removed.Id)} to the active turn for {session.Name}.",
                 cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (!observing)
         {
-            await _stateStore.EnqueueQueuedPromptAsync(removed, cancellationToken).ConfigureAwait(false);
+            await _stateStore.FinishPromptAsync(removed, DispatchOutcome.Unknown);
             _logger.LogWarning(exception, "Queued prompt {PromptId} could not be sent now; it remains queued.", removed.Id);
             await ReplyWithQueueListAsync(
                 message,
                 sender,
                 includeAll: false,
-                $"Could not send queued item {GetShortQueuedPromptId(removed.Id)} now: {exception.Message} It is still queued.",
+                $"Could not send queued item {GetShortQueuedPromptId(removed.Id)} now: {CodexTextFormatting.RuntimeError(exception.Message)} It is still queued. Check /tail before retrying.",
                 cancellationToken).ConfigureAwait(false);
         }
     }
@@ -5050,6 +5226,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         try
         {
             await steerTask.ConfigureAwait(false);
+            await _stateStore.FinishPromptAsync(removed, DispatchOutcome.Accepted);
             _followRegistry.FollowThread(removed.ConversationScope, removed.SessionId);
             await ReplyWithQueueListAsync(
                 message,
@@ -5060,13 +5237,13 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
         catch (Exception exception)
         {
-            await _stateStore.EnqueueQueuedPromptAsync(removed, CancellationToken.None).ConfigureAwait(false);
+            await _stateStore.FinishPromptAsync(removed, DispatchOutcome.Unknown);
             _logger.LogWarning(exception, "Slow queued prompt {PromptId} could not be sent now; it remains queued.", removed.Id);
             await ReplyWithQueueListAsync(
                 message,
                 sender,
                 includeAll: false,
-                $"Could not send queued item {GetShortQueuedPromptId(removed.Id)} now: {exception.Message} It is still queued.",
+                $"Could not send queued item {GetShortQueuedPromptId(removed.Id)} now: {CodexTextFormatting.RuntimeError(exception.Message)} It is still queued. Check /tail before retrying.",
                 CancellationToken.None).ConfigureAwait(false);
         }
     }
@@ -5099,7 +5276,17 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 : $"Repository: {_repositoryDisplayLabel ?? CodexTextFormatting.ResolveProjectName(_configuredRepositoryPath)}{Environment.NewLine}{prefix}"
             : prefix;
         string text = FormatQueuedPrompts(prompts, includeAll, message.ConversationScope, queuePrefix);
-        await ReplyAsync(sender, message, text, BuildQueuedPromptButtons(prompts), cancellationToken).ConfigureAwait(false);
+        var buttons = BuildQueuedPromptButtons(prompts);
+        if (!includeAll && IsPrivateChat(message))
+        {
+            bool paused = await _stateStore.IsQueuePausedAsync(message.ConversationScope, cancellationToken);
+            if (paused)
+            {
+                text = "Queue paused in this chat." + Environment.NewLine + text;
+            }
+            buttons = [.. buttons ?? [], [paused ? new("Resume queue", "panel:resume") : new("Pause queue", "panel:pause"), new("Refresh", "panel:queue")]];
+        }
+        await ReplyAsync(sender, message, text, buttons, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<ResolvedQueuedPrompt> ResolveOwnedQueuedPromptAsync(
@@ -5325,6 +5512,10 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     {
         StringBuilder builder = new();
         builder.AppendLine($"Codex Telegram doctor {GetApplicationVersion()}");
+        if (IsRuntimeOperator(message) && _runtimeSetup is not null)
+        {
+            builder.AppendLine(await _runtimeSetup.ExecuteAsync("status", () => Task.FromResult(false), cancellationToken));
+        }
         builder.AppendLine();
         builder.AppendLine(await FormatDoctorConversationAsync(message, cancellationToken).ConfigureAwait(false));
         builder.AppendLine();
@@ -5533,6 +5724,20 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             return await ResolveActiveSessionAsync(conversation, cancellationToken, ownerUserId).ConfigureAwait(false);
         }
 
+        // Panel callbacks carry the full ID. Keep the target fixed even if a
+        // different session is selected while the runtime lookup is in flight.
+        if (Guid.TryParseExact(sessionId, "D", out _))
+        {
+            var current = await _sessionManager.GetSessionAsync(sessionId, cancellationToken)
+                ?? await GetRemoteSessionAsync(ownerUserId ?? conversation.ChatId, sessionId, cancellationToken);
+            if (current != null)
+            {
+                return IsSessionInConfiguredRepository(current)
+                    ? new ResolvedSession(current, string.Empty)
+                    : new ResolvedSession(null, BuildRepositorySessionRejectedMessage());
+            }
+        }
+
         IReadOnlyCollection<CodexSessionSummary> sessions = await _sessionManager.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
         List<CodexSessionSummary> matches = sessions
             .Where(session => session.Id.Equals(sessionId, StringComparison.OrdinalIgnoreCase)
@@ -5617,7 +5822,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         return session;
     }
 
-    private async Task<ResolvedProject> ResolveActiveProjectAsync(TelegramConversationScope conversation, CancellationToken cancellationToken)
+    private async Task<ResolvedProject> ResolveActiveProjectAsync(TelegramConversationScope conversation, CancellationToken cancellationToken, bool allowDefault = false)
     {
         if (IsRepositoryMode)
         {
@@ -5634,9 +5839,15 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         if (string.IsNullOrWhiteSpace(activeProject))
         {
             IReadOnlyList<ProjectChoice> projects = await ListProjectChoicesAsync(cancellationToken).ConfigureAwait(false);
+            if (allowDefault && projects.Count == 0 && ValidatedDefaultDirectory() is { } fallback)
+            {
+                return new ResolvedProject(new ProjectChoice(GetProjectKey(fallback),
+                    CodexTextFormatting.ResolveProjectName(fallback), fallback, DateTimeOffset.MinValue), string.Empty);
+            }
+
             string guidance = projects.Count == 0
                 ? "Select a project before creating a session. Use /project add <absolute directory path>."
-                : "Select a project before creating a session. Use /projects, then tap Use.";
+                : "Select a project before creating a session. Open /projects and tap a name.";
             return new ResolvedProject(null, guidance);
         }
 
@@ -5649,6 +5860,17 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
 
         return new ResolvedProject(project, string.Empty);
+    }
+
+    private string? ValidatedDefaultDirectory()
+    {
+        if (string.IsNullOrWhiteSpace(_defaultWorkingDirectory))
+        {
+            return null;
+        }
+
+        var result = _workspaceBrowser.ValidateWorkingDirectory(_defaultWorkingDirectory);
+        return result is { IsValid: true, IsAllowlisted: true, Exists: true, IsDirectory: true } ? result.NormalizedPath : null;
     }
 
     private async Task<string?> ResolvePreferredWorkingDirectoryAsync(TelegramConversationScope conversation, CancellationToken cancellationToken)
@@ -5721,7 +5943,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     {
         CodexSupervisionTaskSnapshot? remoteTask = await GetRemoteTaskForSessionAsync(ownerUserId, session.Id, cancellationToken).ConfigureAwait(false);
         return remoteTask is null
-            ? await _sessionManager.GetModelSettingsAsync(session.Id, cancellationToken).ConfigureAwait(false)
+            ? await _sessionManager.GetModelSettingsAsync(session, cancellationToken).ConfigureAwait(false)
             : _remoteSessionSettingsRelay is null
                 ? throw new InvalidOperationException("Remote model and goal controls are not configured on this host.")
                 : await _remoteSessionSettingsRelay.GetModelSettingsAsync(remoteTask, ownerUserId, cancellationToken).ConfigureAwait(false);
@@ -5822,7 +6044,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         {
             bool isLastChunk = index == chunks.Count - 1;
             IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? chunkButtons = isLastChunk
-                ? MergeButtons(buttons, includeNavigationButtons ? BuildNavigationButtons(IsRepositoryMode) : null)
+                ? MergeButtons(buttons, includeNavigationButtons ? BuildNavigationButtons() : null)
                 : null;
 
             if (index == 0 && editMessageId.HasValue && chunks.Count == 1)
@@ -5852,19 +6074,28 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
     }
 
+    // A draft callback points at the bot's editable card. Reactions belong on the user's input.
+    private static int? ReactionTarget(TelegramInboundMessage message)
+        => message.SourceMessageIds switch
+        {
+            { Count: > 0 } ids => ids[^1],
+            null => message.SourceMessageId,
+            _ => null,
+        };
+
     private static async Task ReactToSourceMessageAsync(
         ITelegramBotMessageSender sender,
         TelegramInboundMessage message,
         TelegramMessageReactionKind kind,
         CancellationToken cancellationToken)
     {
-        if (!message.SourceMessageId.HasValue)
+        if (ReactionTarget(message) is not int id)
         {
             return;
         }
 
         await sender.ReactToMessageAsync(
-            new TelegramMessageReaction(message.ConversationScope, message.SourceMessageId.Value, kind),
+            new TelegramMessageReaction(message.ConversationScope, id, kind),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -6037,78 +6268,6 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
     }
 
-    private string BuildHelpText()
-    {
-        List<string> lines =
-        [
-            "Commands:",
-            IsRepositoryMode
-                ? "Use the buttons below for quick navigation between sessions, the configured repository, and help."
-                : "Use the buttons below for quick navigation between sessions, projects, and help.",
-            $"/help - {TelegramCommandCatalog.GetDescription("help")}",
-            $"/whoami - {TelegramCommandCatalog.GetDescription("whoami")}",
-            $"/version - {TelegramCommandCatalog.GetDescription("version")}",
-            $"/trust - {TelegramCommandCatalog.GetDescription("trust")}",
-            $"/setup openai-key - configure voice transcription in this private chat",
-        ];
-
-        if (IsRepositoryMode)
-        {
-            lines.Add($"/repo - {TelegramCommandCatalog.GetDescription("repo")}");
-        }
-        else
-        {
-            lines.Add($"/projects - {TelegramCommandCatalog.GetDescription("projects")}");
-            lines.Add($"/project add <path> - {TelegramCommandCatalog.GetDescription("project")}");
-            lines.Add($"/project <number|name|path> - {TelegramCommandCatalog.GetDescription("project")}");
-        }
-
-        lines.AddRange([
-            "/topics - list Telegram topics/sessions in this chat",
-            "/topic list - list Telegram topics/sessions in this chat",
-            "/topic new <name> [| <absolute directory path>] - create a new Telegram forum topic and session in a forum-enabled supergroup",
-            "/topic attach [sessionId] - bind the current Telegram forum topic to an existing Codex session",
-            "/topic current - show the active topic/session in this conversation",
-            "/sessions - show active and Telegram-managed sessions",
-            "/sessions all [count] - show recent Codex history",
-            "/new [name] - create and select a Codex session in this conversation",
-            "/task <new|remote|status|release|discard> ... - manage an isolated task workspace",
-            "/update status|confirm|rollback confirm - request or inspect an external host update",
-            "/use <sessionId> - select the active session for this conversation",
-            "/resume <sessionId> - resume a session in this conversation",
-            "/send <text> - send text to the active session",
-            "/plan <request> - ask Codex to plan and clarify before implementation",
-            "/answer <answer> - answer a pending Plan mode question",
-            "/steer <text> - steer the active turn in the selected session",
-            "/queue - view, edit, delete, or send queued prompts now",
-            "/model [model] [thinking <effort>] - show or change the selected session model",
-            "/thinking <minimal|low|medium|high|xhigh> - change the selected session thinking effort",
-            "/goal [objective|set <objective>|clear|pause|resume|complete] - show or change the selected session goal",
-            "/tail [count] - show recent output and keep following the session live",
-            "/status [sessionId] - show session status",
-            "/handoff [sessionId] - emit a bounded task/review context handoff",
-            "/usage - show Codex account usage remaining and reset times",
-            "/doctor - explain authorization, routing, active project/session, workspace roots, and queue state",
-            "/debug [status|on|off|reset] - show or change diagnostic message preambles",
-            "/debug trace <on|off|status|latest> - control or inspect local trace diagnostics",
-            "/trace [latest|traceId|status|on|off|reset] - inspect turn delivery diagnostics",
-            "/output mode [compact|verbose|live|balanced|final|reset] - show or change Telegram output presentation mode",
-            "/turn [updates|progress|full|final] [sessionId] [turnId] - show operational turn history",
-            "/outbound - show outbound Telegram queue status",
-            "/stop [sessionId] - gracefully stop a session",
-            "/restart confirm - explain how to restart this standalone process",
-            "/kill <sessionId> confirm - hard-stop a session",
-            "/rename <sessionId> <new name> - rename a session",
-            "/forget <sessionId> - hide a stopped/exited session without deleting logs",
-            "Plain text and audio in a private chat, trusted group, or topic stay on that conversation's session; if the conversation has none yet, the first message starts one and live output follows automatically.",
-            "In forum topics, if plain text gets no response, Telegram bot privacy is likely hiding non-command messages; use /send <text> or disable privacy for this bot.",
-            "Images, documents, and other attachments are forwarded to Codex; voice notes are transcribed with the configured OpenAI transcription model first.",
-            "Voice/text control phrase: Codex settings model gpt-5.4-mini thinking high: <prompt>"
-        ]);
-
-        return string.Join(Environment.NewLine, lines);
-    }
-
     private static string BuildVersionText()
         => string.Join(Environment.NewLine, [
             $"Incursa Codex Telegram {GetApplicationVersion()}",
@@ -6250,27 +6409,6 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     private static string GetApplicationVersion()
         => typeof(TelegramCodexBotCommandHandler).Assembly.GetName().Version?.ToString() ?? "unknown";
 
-    private static string FormatProjects(IReadOnlyList<ProjectChoice> projects, string? activeProject)
-    {
-        if (projects.Count == 0)
-        {
-            return "No projects are configured. Use /project add <absolute directory path>.";
-        }
-
-        StringBuilder builder = new();
-        builder.AppendLine("Projects:");
-        for (int index = 0; index < projects.Count; index++)
-        {
-            ProjectChoice project = projects[index];
-            string activeMarker = PathComparer.Equals(project.WorkingDirectory, activeProject) ? "*" : " ";
-            builder.AppendLine($"{activeMarker} {index + 1}. {project.Name}");
-            builder.AppendLine($"   {project.WorkingDirectory}");
-        }
-
-        builder.AppendLine("Use /project add <absolute path> to add another.");
-        return builder.ToString().TrimEnd();
-    }
-
     private static string FormatTrustResult(TelegramInboundMessage message, bool alreadyConfigured, bool alreadyTrusted)
     {
         string action = alreadyConfigured
@@ -6295,15 +6433,13 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     private static string BuildSelectedProjectReply(string action, ProjectChoice project)
         => string.Join(Environment.NewLine, [
             $"{action} project {project.Name}.",
-            project.WorkingDirectory,
-            "Use /new [name] to start a Codex session there."
+            "New sessions will start here."
         ]);
 
     private static string FormatProjectStatus(ProjectChoice project)
         => string.Join(Environment.NewLine, [
             $"Project: {project.Name}",
-            $"Path: {project.WorkingDirectory}",
-            "New sessions will start in this directory."
+            "New sessions will start here."
         ]);
 
     private static SessionListView BuildSessionListView(
@@ -6324,42 +6460,10 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
 
         return new SessionListView(
             filtered.Take(request.Limit).ToArray(),
-            sessions.Count,
             filtered.Count,
             request.IncludeAll,
             request.Limit,
             activeSessionId);
-    }
-
-    private static string FormatSessions(SessionListView view)
-    {
-        if (view.Sessions.Count == 0)
-        {
-            return view.TotalSessionCount == 0
-                ? "No Codex sessions are known yet. Use /new [name] to create one."
-                : "No active or Telegram-managed sessions. Use /new [name], or /sessions all 10 to browse recent Codex history.";
-        }
-
-        StringBuilder builder = new();
-        builder.AppendLine(view.IncludeAll ? "Recent Codex sessions:" : "Sessions:");
-        for (int index = 0; index < view.Sessions.Count; index++)
-        {
-            CodexSessionSummary session = view.Sessions[index];
-            string activeMarker = string.Equals(session.Id, view.ActiveSessionId, StringComparison.OrdinalIgnoreCase) ? "*" : " ";
-            builder.AppendLine($"{activeMarker} {index + 1}. {session.Name} · {FormatStatusValue(session.Status)} · {FormatRelativeAge(session.LastActivityUtc)}");
-        }
-
-        if (view.FilteredSessionCount > view.Sessions.Count)
-        {
-            builder.AppendLine($"Showing {view.Sessions.Count} of {view.FilteredSessionCount}. Use /sessions all {Math.Min(view.FilteredSessionCount, view.Limit + DefaultSessionListLimit)} for more.");
-        }
-
-        if (!view.IncludeAll && view.TotalSessionCount > view.FilteredSessionCount)
-        {
-            builder.AppendLine("Older idle history is hidden. Use /sessions all 10.");
-        }
-
-        return builder.ToString().TrimEnd();
     }
 
     private static string FormatTopicList(
@@ -6465,13 +6569,11 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         CancellationToken cancellationToken)
     {
         StringBuilder builder = new();
-        builder.AppendLine("Status");
+        builder.AppendLine($"Session · {CardLabel(session.Name)}");
         if (IsRepositoryMode)
         {
-            builder.AppendLine($"Repository: {_repositoryDisplayLabel ?? CodexTextFormatting.ResolveProjectName(_configuredRepositoryPath)}");
+            builder.AppendLine($"Repository · {CardLabel(_repositoryDisplayLabel ?? CodexTextFormatting.ResolveProjectName(_configuredRepositoryPath))}");
         }
-
-        builder.AppendLine($"Session: {session.Name} ({GetShortSessionId(session.Id)})");
         string? activeTurnId = _turnCoordinator.GetActiveTurnId(session.Id);
         string? diagnosticTurnId = activeTurnId ?? session.LastTurnCloseout?.TurnId;
         TelegramOutboundQueueStatus outbound = await _outboundQueue.GetStatusAsync(cancellationToken).ConfigureAwait(false);
@@ -6483,52 +6585,46 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         CodexActiveTurnStateVm? activeTurn = _turnCoordinator.TryGetActiveTurnState(session.Id);
         TelegramSessionCardBehavior behavior = TelegramSessionCardBehavior.Resolve(session, activeTurnId, activeTurn, destination, diagnostics);
 
-        bool active = activeTurnId is not null;
-        builder.AppendLine($"Active: {(active ? "yes" : "no")}");
-        builder.AppendLine($"Current: {FormatCurrentActivity(behavior, activeTurn)}");
-        if (activeTurn is not null)
+        string activity = FormatCurrentActivity(behavior, activeTurn);
+        string when = activeTurn is not null
+            ? FormatDuration(DateTimeOffset.UtcNow - activeTurn.StartedAt)
+            : FormatRelativeAge(session.LastActivityUtc);
+        builder.AppendLine($"{behavior.StateText} · {when}");
+        if (activity != behavior.StateText)
         {
-            builder.AppendLine($"Elapsed: {FormatDuration(DateTimeOffset.UtcNow - activeTurn.StartedAt)}");
+            builder.AppendLine(CardLabel(CodexTextFormatting.RuntimeError(activity) ?? "", 72));
         }
 
-        builder.AppendLine($"Queue: {queued.Count.ToString(CultureInfo.InvariantCulture)} pending");
-        int pendingMessages = destination?.PendingMessageCount ?? 0;
-        int pendingChunks = destination?.PendingChunkCount ?? 0;
-        if (pendingMessages > 0 || pendingChunks > 0)
+        if (session.LastTurnCloseout is { } last && (last.Warning || !last.FinalResponseSeen))
         {
-            builder.AppendLine($"Telegram: {pendingMessages.ToString(CultureInfo.InvariantCulture)} messages, {pendingChunks.ToString(CultureInfo.InvariantCulture)} chunks pending");
+            builder.AppendLine($"Previous reply · {FormatTurnCloseout(last)}");
         }
-
-        builder.AppendLine($"Mode: {_outputModeState.CurrentMode}");
-        if (settings is not null)
-        {
-            builder.AppendLine($"Model: {FormatModelDisplay(settings)}");
-        }
-
-        if (!string.IsNullOrWhiteSpace(usageSummary))
-        {
-            builder.AppendLine(usageSummary);
-        }
-
-        builder.AppendLine($"Last activity: {FormatRelativeAge(session.LastActivityUtc)}");
-        if (session.LastTurnCloseout is not null)
-        {
-            builder.AppendLine($"Last turn: {FormatTurnCloseout(session.LastTurnCloseout)}");
-        }
-
-        if (!active && diagnostics.TraceId is not null && !string.Equals(diagnostics.LikelyStatus, "unknown", StringComparison.OrdinalIgnoreCase))
-        {
-            builder.AppendLine($"Delivery: {diagnostics.LikelyStatus}");
-        }
-
-        if (destination?.ChatBackoffUntilUtc is { } backoff)
-        {
-            builder.AppendLine($"Telegram delivery delayed until: {backoff:u}");
-        }
-
         if (!string.IsNullOrWhiteSpace(session.LastError))
         {
-            builder.AppendLine($"Last error: {session.LastError}");
+            builder.AppendLine($"Last error · {CardLabel(CodexTextFormatting.RuntimeError(session.LastError) ?? "", 140)}");
+        }
+
+        int queuedCount = queued.Count(item => item.SessionId == session.Id);
+        int pending = Math.Max(destination?.PendingMessageCount ?? 0, destination?.PendingChunkCount ?? 0);
+        if (pending > 0)
+        {
+            builder.AppendLine($"Telegram · {pending} pending");
+        }
+        if (destination?.ChatBackoffUntilUtc is { } backoff)
+        {
+            builder.AppendLine($"Delivery delayed until {backoff:u}");
+        }
+
+        builder.AppendLine();
+        if (settings is not null)
+        {
+            string effort = string.IsNullOrWhiteSpace(settings.ReasoningEffort) ? "default" : settings.ReasoningEffort;
+            builder.AppendLine($"{FormatModelDisplay(settings)} · {effort} thinking");
+        }
+        builder.AppendLine($"{ReplyStyle(_outputModeState.CurrentMode)} · {queuedCount} queued");
+        if (!string.IsNullOrWhiteSpace(usageSummary))
+        {
+            builder.AppendLine().AppendLine(usageSummary);
         }
 
         return new TelegramSessionStatusCard(builder.ToString().TrimEnd(), behavior.Buttons);
@@ -6569,39 +6665,41 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         return $"{closeout.Status} {FormatRelativeAge(closeout.CompletedAtUtc)} ({flags})";
     }
 
-    private string FormatOutputModeStatus(string? heading = null)
-    {
-        StringBuilder builder = new();
-        if (!string.IsNullOrWhiteSpace(heading))
+    private static string ReplyStyle(TelegramOutputPresentationMode mode)
+        => mode switch
         {
-            builder.AppendLine(heading);
-        }
+            TelegramOutputPresentationMode.LiveCard => "Live card",
+            TelegramOutputPresentationMode.FinalOnly => "Final only",
+            _ => mode.ToString(),
+        };
 
-        builder.AppendLine($"Output mode: {_outputModeState.CurrentMode}");
-        builder.AppendLine($"Source: {(_outputModeState.HasRuntimeOverride ? "runtime override" : "configuration")}");
-        builder.AppendLine();
-        builder.AppendLine("Compact: final messages plus sparse still-working pulses.");
-        builder.AppendLine("Verbose: durable progress/update/final messages.");
-        builder.AppendLine("LiveCard: progress/update events update a card; final output stays durable.");
-        builder.AppendLine("Balanced: concise milestones plus sparse still-working pulses; final output stays durable.");
-        builder.AppendLine("FinalOnly: only final output, errors, approvals, and artifacts are pushed.");
-        return builder.ToString().TrimEnd();
+    private string FormatOutputModeStatus()
+    {
+        string source = _outputModeState.HasRuntimeOverride ? "until restart" : "default";
+        return string.Join(Environment.NewLine, [
+            $"Reply style · {ReplyStyle(_outputModeState.CurrentMode)} ({source})",
+            "Applies to all chats on this bot. Thinking effort stays the same.",
+            "",
+            "Live card · Progress near the latest messages",
+            "Balanced · Milestones and reminders",
+            "Compact · Occasional reminders",
+            "Final only · Typing, then the answer",
+            "Verbose · Keep each update",
+        ]) + (_outputModeState.CurrentMode == TelegramOutputPresentationMode.FinalOnly
+            ? "\n\nSkip drafts for short messages in Settings → Text input." : "");
     }
 
-    private static IReadOnlyList<IReadOnlyList<TelegramReplyButton>> BuildOutputModeButtons()
-        =>
-        [
-            [
-                new TelegramReplyButton("Compact", "outmode:compact"),
-                new TelegramReplyButton("Verbose", "outmode:verbose"),
-                new TelegramReplyButton("LiveCard", "outmode:live"),
-            ],
-            [
-                new TelegramReplyButton("Balanced", "outmode:balanced"),
-                new TelegramReplyButton("FinalOnly", "outmode:final"),
-                new TelegramReplyButton("Reset", "outmode:reset"),
-            ],
+    private IReadOnlyList<IReadOnlyList<TelegramReplyButton>> BuildOutputModeButtons()
+    {
+        TelegramReplyButton Choice(TelegramOutputPresentationMode mode, string command)
+            => new((_outputModeState.CurrentMode == mode ? "✓ " : "") + ReplyStyle(mode), $"outmode:{command}");
+        return [
+            [Choice(TelegramOutputPresentationMode.LiveCard, "live"), Choice(TelegramOutputPresentationMode.Balanced, "balanced")],
+            [Choice(TelegramOutputPresentationMode.Compact, "compact"), Choice(TelegramOutputPresentationMode.FinalOnly, "final")],
+            [Choice(TelegramOutputPresentationMode.Verbose, "verbose"), new("Use default", "outmode:reset")],
+            [new("Settings", "nav:settings"), new("Home", "nav:home")],
         ];
+    }
 
     private static bool TryParseOutputMode(string value, out TelegramOutputPresentationMode mode)
     {
@@ -6652,23 +6750,52 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             .TakeLast(40)
             .ToArray();
 
-        StringBuilder builder = new();
-        builder.AppendLine($"Turn {FormatHistoryViewName(normalizedView)}");
-        builder.AppendLine($"Session: {session.Name} ({GetShortSessionId(session.Id)})");
-        builder.AppendLine($"Turn: {effectiveTurnId ?? "(latest)"}");
-        builder.AppendLine();
-
+        string heading = $"Turn {FormatHistoryViewName(normalizedView)} · {CardLabel(session.Name)}";
+        if (normalizedView == "updates")
+        {
+            // Summarize the latest work. Streaming fragments and duplicate delivery
+            // receipts belong in the full history, not the phone-sized overview.
+            string[] lines = events.Where(evt => evt.Kind != CodexSessionEventKind.AssistantOutput || IncludeHistoryEvent(evt, "final"))
+                .Reverse()
+                .DistinctBy(evt => evt.Kind == CodexSessionEventKind.AssistantOutput ? "reply" : evt.Title)
+                .Take(4)
+                .Reverse()
+                .Select(evt =>
+                {
+                    string detail = evt.Kind == CodexSessionEventKind.AssistantOutput ? "Reply ready"
+                        : string.IsNullOrWhiteSpace(evt.Summary) || evt.Title == evt.Summary ? evt.Title : $"{evt.Title} · {evt.Summary}";
+                    return $"{FormatRelativeAge(evt.Timestamp)} · {CardLabel(CodexTextFormatting.RuntimeError(detail) ?? "", 68)}";
+                }).ToArray();
+            if (lines.Length > 0)
+            {
+                return $"{heading}\n\n{string.Join(Environment.NewLine, lines)}";
+            }
+            if (events.Count > 0)
+            {
+                return $"{heading}\n\nWriting a reply. Open Full turn for details.";
+            }
+        }
         if (events.Count == 0)
         {
-            builder.AppendLine("No matching operational history is available in this process. Use /tail or /trace for deeper diagnostics.");
-            return builder.ToString().TrimEnd();
+            return $"{heading}\n\nNo recent entries here. Check /tail for saved output.";
         }
 
+        if (normalizedView == "final")
+        {
+            string[] replies = events.Select(evt => evt.Summary ?? evt.Title).Distinct().ToArray();
+            return $"{heading}\n\n{string.Join("\n\n", replies)}";
+        }
+
+        StringBuilder builder = new(heading);
+        if (effectiveTurnId != null)
+        {
+            builder.AppendLine().Append($"Turn ID · {effectiveTurnId}");
+        }
+        builder.AppendLine().AppendLine();
         foreach (CodexSessionEventRecord evt in events)
         {
             builder.AppendLine(FormatHistoryEvent(evt));
         }
-
         return builder.ToString().TrimEnd();
     }
 
@@ -6677,15 +6804,16 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         return
         [
             [
-                new TelegramReplyButton("Show Updates", $"turn:updates|{sessionId}"),
-                new TelegramReplyButton("Show Progress", $"turn:progress|{sessionId}"),
+                new TelegramReplyButton("Updates", $"turn:updates|{sessionId}"),
+                new TelegramReplyButton("Progress", $"turn:progress|{sessionId}"),
             ],
             [
-                new TelegramReplyButton("Show Full Turn", $"turn:full|{sessionId}"),
+                new TelegramReplyButton("Full turn", $"turn:full|{sessionId}"),
                 new TelegramReplyButton("Final", $"turn:final|{sessionId}"),
             ],
             [
-                new TelegramReplyButton("Trace", $"trace:{sessionId}"),
+                new TelegramReplyButton("Session", $"status:{sessionId}"),
+                new TelegramReplyButton("Home", "nav:home"),
             ],
         ];
     }
@@ -6809,7 +6937,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     /// <param name="cancellationToken">Cancellation token for the lookup.</param>
     /// <returns>Compact usage text, or <see langword="null" /> when usage is unavailable or too slow.</returns>
     private Task<string?> TryBuildAccountUsageSummaryAsync(CancellationToken cancellationToken)
-        => TryBuildAccountUsageSummaryAsync(InlineUsageSummaryTimeout, useCachedMissingSummary: true, cancellationToken);
+        => FetchAccountUsageSummaryAsync(InlineUsageSummaryTimeout, cancellationToken);
 
     /// <summary>
     /// Builds the compact account usage line for the explicit status command.
@@ -6817,56 +6945,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     /// <param name="cancellationToken">Cancellation token for the lookup.</param>
     /// <returns>Compact usage text, or <see langword="null" /> when usage is unavailable.</returns>
     private Task<string?> TryBuildStatusAccountUsageSummaryAsync(CancellationToken cancellationToken)
-        => TryBuildAccountUsageSummaryAsync(StatusUsageSummaryTimeout, useCachedMissingSummary: false, cancellationToken);
-
-    /// <summary>
-    /// Builds and caches the compact account usage line with caller-specific timeout behavior.
-    /// </summary>
-    /// <param name="timeoutDuration">Maximum time to wait for the Codex app-server.</param>
-    /// <param name="useCachedMissingSummary">Whether a cached missing result is good enough for this caller.</param>
-    /// <param name="cancellationToken">Cancellation token for the lookup.</param>
-    /// <returns>Compact usage text, or <see langword="null" /> when usage is unavailable.</returns>
-    private async Task<string?> TryBuildAccountUsageSummaryAsync(
-        TimeSpan timeoutDuration,
-        bool useCachedMissingSummary,
-        CancellationToken cancellationToken)
-    {
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        if (CanUseCachedUsageSummary(now, useCachedMissingSummary))
-        {
-            return _cachedUsageSummary;
-        }
-
-        await _usageSummaryLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            now = DateTimeOffset.UtcNow;
-            if (CanUseCachedUsageSummary(now, useCachedMissingSummary))
-            {
-                return _cachedUsageSummary;
-            }
-
-            _cachedUsageSummary = await FetchAccountUsageSummaryAsync(timeoutDuration, cancellationToken).ConfigureAwait(false);
-            _cachedUsageSummaryExpiresAtUtc = now.Add(InlineUsageSummaryCacheDuration);
-            _hasCachedUsageSummary = true;
-            return _cachedUsageSummary;
-        }
-        finally
-        {
-            _usageSummaryLock.Release();
-        }
-    }
-
-    /// <summary>
-    /// Checks whether the cached usage summary is acceptable for the current caller.
-    /// </summary>
-    /// <param name="now">Current UTC time.</param>
-    /// <param name="useCachedMissingSummary">Whether cached missing data should suppress another lookup.</param>
-    /// <returns><see langword="true" /> when the cache can be reused.</returns>
-    private bool CanUseCachedUsageSummary(DateTimeOffset now, bool useCachedMissingSummary)
-        => _hasCachedUsageSummary
-            && _cachedUsageSummaryExpiresAtUtc > now
-            && (useCachedMissingSummary || !string.IsNullOrWhiteSpace(_cachedUsageSummary));
+        => FetchAccountUsageSummaryAsync(StatusUsageSummaryTimeout, cancellationToken);
 
     /// <summary>
     /// Fetches and formats a compact usage line from Codex within a bounded timeout.
@@ -6877,17 +6956,19 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
     private async Task<string?> FetchAccountUsageSummaryAsync(TimeSpan timeoutDuration, CancellationToken cancellationToken)
     {
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(timeoutDuration);
+        timeout.CancelAfter(RecentUsageSummary(_accountUsageService.LastReading, DateTimeOffset.UtcNow) != null
+            ? InlineUsageSummaryTimeout : timeoutDuration);
 
         try
         {
-            CodexAccountUsageVm usage = await _accountUsageService.GetUsageAsync(timeout.Token).ConfigureAwait(false);
+            CodexAccountUsageVm usage = await _accountUsageService.GetUsageAsync(timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false);
             return FormatAccountUsageSummary(usage);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
             _logger.LogDebug(exception, "Codex usage summary lookup timed out before a control reply was sent.");
-            return null;
+            return RecentUsageSummary(_accountUsageService.LastReading, DateTimeOffset.UtcNow)
+                ?? "Rate limits unavailable in time. Use /usage to check.";
         }
         catch (FileNotFoundException exception)
         {
@@ -6911,6 +6992,19 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
     }
 
+    internal static string? RecentUsageSummary(CodexAccountUsageVm? reading, DateTimeOffset now)
+    {
+        if (reading == null || reading.RetrievedAtUtc > now || now - reading.RetrievedAtUtc >= TimeSpan.FromMinutes(5)
+            || ResolvePrimaryUsageBucket(reading) is not { } bucket
+            || bucket.Primary?.ResetsAtUtc <= now || bucket.Secondary?.ResetsAtUtc <= now)
+        {
+            return null;
+        }
+
+        string? summary = FormatAccountUsageSummary(reading with { RetrievedAtUtc = now });
+        return summary == null ? null : $"{summary} (sampled {reading.RetrievedAtUtc:HH:mm:ss} UTC)";
+    }
+
     private static string? FormatAccountUsageSummary(CodexAccountUsageVm usage)
     {
         CodexRateLimitSnapshotVm? primaryBucket = ResolvePrimaryUsageBucket(usage);
@@ -6920,17 +7014,15 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
 
         List<string> windows = [];
-        AddUsageWindowSummary(windows, "primary block", primaryBucket.Primary, usage.RetrievedAtUtc);
-        AddUsageWindowSummary(windows, "secondary block", primaryBucket.Secondary, usage.RetrievedAtUtc);
+        AddUsageWindowSummary(windows, "Primary", primaryBucket.Primary, usage.RetrievedAtUtc);
+        AddUsageWindowSummary(windows, "Secondary", primaryBucket.Secondary, usage.RetrievedAtUtc);
         if (windows.Count == 0)
         {
             return null;
         }
 
-        string prefix = string.IsNullOrWhiteSpace(primaryBucket.PlanType)
-            ? "Rate limits"
-            : $"Rate limits ({primaryBucket.PlanType})";
-        return $"{prefix}: {string.Join("; ", windows)}";
+        string plan = string.IsNullOrWhiteSpace(primaryBucket.PlanType) ? "" : $" · {primaryBucket.PlanType}";
+        return $"Remaining{plan}{Environment.NewLine}{string.Join(Environment.NewLine, windows)}";
     }
 
     private static CodexRateLimitSnapshotVm? ResolvePrimaryUsageBucket(CodexAccountUsageVm usage)
@@ -6951,10 +7043,10 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         string label = FormatWindowSummaryLabel(fallbackLabel, window.WindowDurationMinutes);
         int remainingPercent = Math.Clamp(100 - window.UsedPercent, 0, 100);
         StringBuilder builder = new();
-        builder.Append($"{label}: {remainingPercent.ToString(CultureInfo.InvariantCulture)}%");
+        builder.Append($"{label} · {remainingPercent.ToString(CultureInfo.InvariantCulture)}%");
         if (window.ResetsAtUtc is { } resetsAtUtc)
         {
-            builder.Append($", resets {FormatCompactResetTime(retrievedAtUtc, resetsAtUtc)}");
+            builder.Append($" · resets {FormatCompactResetTime(retrievedAtUtc, resetsAtUtc)}");
         }
 
         windows.Add(builder.ToString());
@@ -7011,8 +7103,8 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
 
         return windowDurationMinutes.Value switch
         {
-            300 => "5-hour block",
-            10080 => "weekly block",
+            300 => "5h",
+            10080 => "Weekly",
             _ when windowDurationMinutes.Value % 1440 == 0 => $"{(windowDurationMinutes.Value / 1440).ToString(CultureInfo.InvariantCulture)}-day block",
             _ when windowDurationMinutes.Value % 60 == 0 => $"{(windowDurationMinutes.Value / 60).ToString(CultureInfo.InvariantCulture)}-hour block",
             _ => $"{windowDurationMinutes.Value.ToString(CultureInfo.InvariantCulture)}-minute block",
@@ -7067,6 +7159,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             "Queue commands:",
             "/queue",
             "/queue all",
+            "/queue pause | /queue resume (private chat)",
             "/queue edit <id> <new text>",
             "/queue delete <id>",
             "/queue send <id>"
@@ -7105,7 +7198,12 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
                 : string.Empty;
 
             builder.AppendLine($"{index + 1}. {GetShortQueuedPromptId(prompt.Id)} · {prompt.SessionName} · {FormatRelativeAge(prompt.EnqueuedAt)}{scopeText}{attachmentText}");
-            builder.AppendLine($"   {FormatQueuedPromptPreview(prompt)}");
+            builder.AppendLine(FormatQueuedPromptPreview(prompt));
+            if (prompt.DispatchId != null)
+            {
+                builder.AppendLine(prompt.Sending ? "Sending. Refresh /queue for the result."
+                    : "Delivery uncertain. This session is paused. Check /tail before choosing retry or remove.");
+            }
         }
 
         return builder.ToString().TrimEnd();
@@ -7170,6 +7268,19 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         {
             TelegramQueuedPrompt prompt = prompts[index];
             string suffix = prompts.Count == 1 ? string.Empty : $" {(index + 1).ToString(CultureInfo.InvariantCulture)}";
+            if (prompt.Paused && prompt.DispatchId == null)
+            {
+                rows.Add([new($"Edit{suffix}", $"qedit:{prompt.Id}"), new($"Delete{suffix}", $"qdel:{prompt.Id}")]);
+                continue;
+            }
+            if (prompt.DispatchId != null)
+            {
+                if (!prompt.Sending)
+                {
+                    rows.Add([new($"Review {GetShortQueuedPromptId(prompt.Id)}", $"recover:show|{prompt.DispatchId}")]);
+                }
+                continue;
+            }
             rows.Add([
                 new TelegramReplyButton($"Send now{suffix}", $"qnow:{prompt.Id}"),
                 new TelegramReplyButton($"Edit{suffix}", $"qedit:{prompt.Id}"),
@@ -7272,7 +7383,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
         catch (Exception exception)
         {
-            builder.AppendLine($"- Project state: unavailable ({exception.Message})");
+            builder.AppendLine($"- Project state: unavailable ({CodexTextFormatting.RuntimeError(exception.Message)})");
         }
 
         try
@@ -7290,7 +7401,8 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
         catch (Exception exception)
         {
-            builder.AppendLine($"- Session state: unavailable ({exception.Message})");
+            _logger.LogDebug(exception, "Session diagnostics unavailable.");
+            builder.AppendLine("- Session state unavailable. Check /runtime in the operator chat.");
         }
     }
 
@@ -7317,7 +7429,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
         catch (Exception exception)
         {
-            builder.AppendLine($"- Workspace state: unavailable ({exception.Message})");
+            builder.AppendLine($"- Workspace state: unavailable ({CodexTextFormatting.RuntimeError(exception.Message)})");
         }
     }
 
@@ -7346,7 +7458,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
         catch (Exception exception)
         {
-            builder.AppendLine($"- Queue state: unavailable ({exception.Message})");
+            builder.AppendLine($"- Queue state: unavailable ({CodexTextFormatting.RuntimeError(exception.Message)})");
         }
     }
 
@@ -7409,31 +7521,9 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
 
     private static string FormatModelSettings(CodexSessionModelSettings settings, string? usageSummary = null)
     {
-        StringBuilder builder = new();
-        builder.AppendLine($"Session: {settings.SessionName}");
-        builder.AppendLine($"Model: {FormatModelDisplay(settings)}");
-        builder.AppendLine($"Thinking: {FormatValue(settings.ReasoningEffort)}");
-        if (!string.IsNullOrWhiteSpace(usageSummary))
-        {
-            builder.AppendLine(usageSummary);
-        }
-
-        if (settings.AvailableReasoningEfforts.Count > 0)
-        {
-            builder.AppendLine($"Available thinking: {string.Join(", ", settings.AvailableReasoningEfforts)}");
-        }
-
-        if (settings.AvailableModels.Count > 0)
-        {
-            builder.AppendLine("Use /model <model> thinking <effort>. Examples:");
-            foreach (CodexModelVm model in settings.AvailableModels.Take(8))
-            {
-                builder.AppendLine($"- /model {model.Id} thinking {model.DefaultReasoningEffort}");
-            }
-        }
-
-        builder.AppendLine("Voice phrase: Codex settings model gpt-5.4-mini thinking high: <prompt>");
-        return builder.ToString().TrimEnd();
+        string effort = string.IsNullOrWhiteSpace(settings.ReasoningEffort) ? "default" : settings.ReasoningEffort;
+        string details = $"{CardLabel(settings.SessionName)}\n{FormatModelDisplay(settings)} · {effort} thinking";
+        return string.IsNullOrWhiteSpace(usageSummary) ? details : $"{details}\n\n{usageSummary}";
     }
 
     private static string FormatModelDisplay(CodexSessionModelSettings settings)
@@ -7500,16 +7590,17 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             IsRepositoryMode
                 ? $"Repository: {_repositoryDisplayLabel ?? projectName ?? CodexTextFormatting.ResolveProjectName(session.WorkingDirectory)}"
                 : $"Project: {projectName ?? CodexTextFormatting.ResolveProjectName(session.WorkingDirectory)}",
-            $"Model: {FormatModelDisplay(settings)}",
-            $"Thinking: {FormatValue(settings.ReasoningEffort)}",
+            $"{FormatModelDisplay(settings)} · {settings.ReasoningEffort ?? "default"} thinking",
         ];
 
         if (!string.IsNullOrWhiteSpace(usageSummary))
         {
+            lines.Add("");
             lines.Add(usageSummary);
         }
 
-        lines.Add("Send a message to continue, or use /tail, /status, /model, /thinking, /goal, or /usage when you need a control.");
+        lines.Add("");
+        lines.Add("Send a message to continue.");
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -7536,41 +7627,14 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         return rows;
     }
 
-    internal static IReadOnlyList<IReadOnlyList<TelegramReplyButton>> BuildNavigationButtons(bool repositoryMode = false)
-        => repositoryMode
-            ? [[
-                new TelegramReplyButton("Sessions", "nav:sessions"),
-                new TelegramReplyButton("Repository", "nav:repository"),
-                new TelegramReplyButton("Help", "nav:help")
-            ]]
-            : [[
-                new TelegramReplyButton("Sessions", "nav:sessions"),
-                new TelegramReplyButton("Projects", "nav:projects"),
-                new TelegramReplyButton("Help", "nav:help")
-            ]];
+    internal static IReadOnlyList<IReadOnlyList<TelegramReplyButton>> BuildNavigationButtons()
+        => [[new("Home", "nav:home"), new("Session", "nav:status")]];
 
     private static IReadOnlyList<IReadOnlyList<TelegramReplyButton>> BuildNoSessionButtons(bool repositoryMode = false)
-        => repositoryMode
-            ? [
-                [
-                    new TelegramReplyButton("Create session", "new:_"),
-                    new TelegramReplyButton("Sessions", "nav:sessions"),
-                ],
-                [
-                    new TelegramReplyButton("Repository", "nav:repository"),
-                    new TelegramReplyButton("Help", "nav:help"),
-                ],
-            ]
-            : [
-                [
-                    new TelegramReplyButton("Create session", "new:_"),
-                    new TelegramReplyButton("Sessions", "nav:sessions"),
-                ],
-                [
-                    new TelegramReplyButton("Projects", "nav:projects"),
-                    new TelegramReplyButton("Help", "nav:help"),
-                ],
-            ];
+        => [
+            [new("New session", "new:_"), new("Sessions", "nav:sessions")],
+            [repositoryMode ? new("Repository", "nav:repository") : new("Projects", "nav:projects"), new("Home", "nav:home")],
+        ];
 
     private static string BuildDefaultTopicName(ProjectChoice project)
     {
@@ -7638,19 +7702,19 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
 
         List<IReadOnlyList<TelegramReplyButton>> rows = [];
-        string sessionToken = GetShortSessionId(settings.SessionId);
+        string sessionToken = Encoding.UTF8.GetByteCount(settings.SessionId) <= 44 ? settings.SessionId : GetShortSessionId(settings.SessionId);
         foreach (var item in settings.AvailableModels.Take(8).Select((model, index) => new { Model = model, Index = index }))
         {
             string label = item.Model.DisplayName;
             if (!string.IsNullOrWhiteSpace(settings.Model) && string.Equals(settings.Model, item.Model.Id, StringComparison.OrdinalIgnoreCase))
             {
-                label = "[x] " + label;
+                label = "✓ " + label;
             }
 
             rows.Add([new TelegramReplyButton(label, $"ms:{sessionToken}|{item.Index}")]);
         }
 
-        rows.Add([new TelegramReplyButton("Back", $"back:{sessionToken}")]);
+        rows.Add([new("Session", $"back:{sessionToken}"), new("Home", "nav:home")]);
         return rows;
     }
 
@@ -7662,37 +7726,19 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
         }
 
         List<IReadOnlyList<TelegramReplyButton>> rows = [];
-        string sessionToken = GetShortSessionId(settings.SessionId);
+        string sessionToken = Encoding.UTF8.GetByteCount(settings.SessionId) <= 44 ? settings.SessionId : GetShortSessionId(settings.SessionId);
         foreach (CodexReasoningEffort effort in settings.AvailableReasoningEfforts.Distinct())
         {
             string label = effort.ToString();
             if (!string.IsNullOrWhiteSpace(settings.ReasoningEffort) && string.Equals(settings.ReasoningEffort, effort.ToString(), StringComparison.OrdinalIgnoreCase))
             {
-                label = "[x] " + label;
+                label = "✓ " + label;
             }
 
             rows.Add([new TelegramReplyButton(label, $"ts:{sessionToken}|{effort}")]);
         }
 
-        rows.Add([new TelegramReplyButton("Back", $"back:{sessionToken}")]);
-        return rows;
-    }
-
-    private static IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? BuildProjectButtons(IReadOnlyList<ProjectChoice> projects)
-    {
-        if (projects.Count == 0)
-        {
-            return null;
-        }
-
-        List<IReadOnlyList<TelegramReplyButton>> rows = [];
-        for (int index = 0; index < projects.Count; index++)
-        {
-            ProjectChoice project = projects[index];
-            string suffix = projects.Count == 1 ? string.Empty : $" {(index + 1).ToString(CultureInfo.InvariantCulture)}";
-            rows.Add([new TelegramReplyButton($"Use{suffix}", $"project:{project.Key}")]);
-        }
-
+        rows.Add([new("Session", $"back:{sessionToken}"), new("Home", "nav:home")]);
         return rows;
     }
 
@@ -7768,7 +7814,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             limit = parsedLimit;
         }
 
-        return new SessionListRequest(includeAll, Math.Clamp(limit, 1, 20));
+        return new SessionListRequest(includeAll, Math.Clamp(limit, 1, MaxSessionChoices));
     }
 
     private static GoalCommandRequest ParseGoalCommand(string arguments)
@@ -8091,7 +8137,7 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
             await _stateStore.SetActiveProjectWorkingDirectoryAsync(topicScope, workingDirectory, cancellationToken).ConfigureAwait(false);
         }
 
-        CodexSessionModelSettings settings = await _sessionManager.GetModelSettingsAsync(session.Id, cancellationToken).ConfigureAwait(false);
+        CodexSessionModelSettings settings = await _sessionManager.GetModelSettingsAsync(session, cancellationToken).ConfigureAwait(false);
         string? usageSummary = await TryBuildAccountUsageSummaryAsync(cancellationToken).ConfigureAwait(false);
         string projectName = CodexTextFormatting.ResolveProjectName(workingDirectory);
         await ReplyAsync(
@@ -8152,7 +8198,6 @@ internal sealed class TelegramCodexBotCommandHandler : ITelegramCodexBotUpdateHa
 
     private sealed record SessionListView(
         IReadOnlyList<CodexSessionSummary> Sessions,
-        int TotalSessionCount,
         int FilteredSessionCount,
         bool IncludeAll,
         int Limit,

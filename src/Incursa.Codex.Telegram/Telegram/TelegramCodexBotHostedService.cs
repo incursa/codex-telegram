@@ -16,7 +16,7 @@ namespace Incursa.Codex.Telegram.Telegram;
 
 internal sealed class TelegramCodexBotHostedService : BackgroundService
 {
-    private static readonly UpdateType[] AllowedUpdates = [UpdateType.Message, UpdateType.BusinessMessage, UpdateType.CallbackQuery];
+    internal static IReadOnlyList<UpdateType> AllowedUpdates { get; } = [UpdateType.Message, UpdateType.BusinessMessage, UpdateType.CallbackQuery];
 
     private readonly ITelegramCodexBotUpdateHandler _handler;
     private readonly ITelegramBotMessageSender _sender;
@@ -105,7 +105,7 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
         _logger.LogInformation("Telegram bot long polling stopped.");
     }
 
-    private async Task PollUpdatesAsync(
+    internal async Task PollUpdatesAsync(
         TelegramBotClient client,
         string token,
         int pollingTimeoutSeconds,
@@ -127,7 +127,9 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
             {
                 if (buffered.Count > 0)
                 {
-                    await ProcessBatchAsync(files, buffered, stoppingToken).ConfigureAwait(false);
+                    // Setup stopped reading at the pairing code. Acknowledge only the buffered
+                    // prefix after dispatch, leaving the code and any later messages for the poll.
+                    offset = await ProcessBatchAsync(files, buffered, stoppingToken).ConfigureAwait(false) ?? offset;
                     buffered = [];
                 }
 
@@ -264,6 +266,14 @@ internal sealed class TelegramCodexBotHostedService : BackgroundService
         CancellationToken cancellationToken)
     {
         Message? message = update.Message ?? update.BusinessMessage;
+        // The first regular poll can redeliver the last pairing update.
+        // Never trace or dispatch a private setup challenge as a prompt.
+        if (message?.Chat.Type == ChatType.Private && message.Text is { } challengeText
+            && System.Text.RegularExpressions.Regex.IsMatch(challengeText, @"(?i)^\s*(?:setup code\s+)?CT-[0-9A-F]{8}\s*$"))
+        {
+            return;
+        }
+
         if (message is not null)
         {
             _logger.LogDebug(

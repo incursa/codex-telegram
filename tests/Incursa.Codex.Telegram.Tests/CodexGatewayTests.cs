@@ -71,6 +71,59 @@ public sealed class CodexGatewayTests
     }
 
     [Fact]
+    public async Task ExactSessionLookupReadsOneThreadWithoutListingAccountHistory()
+    {
+        using TemporaryDirectory dataRoot = TemporaryDirectory.Create();
+        using TemporaryDirectory workspace = TemporaryDirectory.Create();
+        ScriptedCodexRuntimeClient client = new();
+        string id = Guid.NewGuid().ToString();
+        client.QueueReadThreadSnapshot(id, CreateSnapshot(id, "Current", workspace.Path));
+        client.QueueListThreadsResult(new CodexThreadListResult { Threads = [CreateSummary("other", "Other", "Other", workspace.Path)] });
+        await using var registry = CreateRegistry(new RecordingRuntimeClientFactory(client));
+        var gateway = CreateGateway(CreateTelegramOptions(dataRoot.Path, workspace.Path), registry);
+        var result = await gateway.ListThreadsAsync(new(null, "all", "updatedAt", true, null, 25, id));
+        Assert.Equal(id, Assert.Single(result).Id);
+        var unconsumed = await gateway.ListThreadsAsync(new(null, "all", "updatedAt", true, null, 25));
+        Assert.Equal("other", Assert.Single(unconsumed).Id);
+    }
+
+    [Fact]
+    public async Task SessionLookupOnlyMaterializesTheRequestedThread()
+    {
+        using TemporaryDirectory dataRoot = TemporaryDirectory.Create();
+        using TemporaryDirectory workspace = TemporaryDirectory.Create();
+        ScriptedCodexRuntimeClient client = new();
+        client.QueueListThreadsResult(new CodexThreadListResult
+        {
+            Threads = [
+                CreateSummary("one", "Alpha", "First", workspace.Path),
+                CreateSummary("two", "Bravo", "Second", workspace.Path),
+            ],
+        });
+        await using var registry = CreateRegistry(new RecordingRuntimeClientFactory(client));
+        var gateway = CreateGateway(CreateTelegramOptions(dataRoot.Path, workspace.Path), registry);
+        var result = await gateway.ListThreadsAsync(new(null, "all", "updatedAt", true, null, 25, "two"));
+        Assert.Equal("two", Assert.Single(result).Id);
+    }
+
+    [Fact]
+    public async Task InterruptedMarkerSurvivesUnavailableRuntimeAtStartup()
+    {
+        using TemporaryDirectory dataRoot = TemporaryDirectory.Create();
+        using TemporaryDirectory workspace = TemporaryDirectory.Create();
+        var store = new CodexThreadManifestStore(CreateTelegramOptions(dataRoot.Path, workspace.Path), TimeProvider.System);
+        await store.UpdateAsync("thread-1", manifest =>
+        {
+            manifest.InterruptedTurn = CreateInterruptedTurnRecord("turn-1");
+            return manifest;
+        }, default);
+        var client = new ScriptedCodexRuntimeClient { Capabilities = null };
+        await using var registry = CreateRegistry(new RecordingRuntimeClientFactory(client), manifestStore: store);
+        Assert.Empty(await registry.ReattachPersistedTurnsAsync(["thread-1"], default));
+        Assert.Equal("turn-1", (await store.ReadAsync("thread-1", default))?.InterruptedTurn?.TurnId);
+    }
+
+    [Fact]
     public async Task GetThreadAsync_DoesNotCreateManifestForReadOnlyThreadInspection()
     {
         using TemporaryDirectory dataRoot = TemporaryDirectory.Create();
@@ -318,6 +371,96 @@ public sealed class CodexGatewayTests
     }
 
     [Fact]
+    public async Task ManagedPickerUsesManifestsAndLiveTurnsWithoutReadingAccountHistory()
+    {
+        using TemporaryDirectory dataRoot = TemporaryDirectory.Create();
+        using TemporaryDirectory workspace = TemporaryDirectory.Create();
+        var options = CreateTelegramOptions(dataRoot.Path, workspace.Path);
+        var store = new CodexThreadManifestStore(options, TimeProvider.System);
+        foreach (string id in new[] { "tracked", "selected", "running", "forgotten" })
+        {
+            await store.SaveAsync(new CodexThreadManifestRecord
+            {
+                ThreadId = id,
+                ThreadName = $"Session {id}",
+                WorkingDirectory = workspace.Path,
+                InterruptedTurn = id == "tracked" ? CreateInterruptedTurnRecord("earlier") : null,
+            }, default);
+        }
+        using var state = new TelegramBotStateStore(options);
+        await state.ForgetSessionAsync("forgotten", default);
+
+        ScriptedCodexRuntimeClient client = new();
+        client.QueueListThreadsResult(new CodexThreadListResult { Threads = [CreateSummary("history", "Older", "", workspace.Path)] });
+        await using var registry = CreateRegistry(new RecordingRuntimeClientFactory(client));
+        var gateway = CreateGateway(options, registry);
+        var manager = CreateSessionManager(gateway, registry, options, NullCodexSessionEventLog.Instance, state);
+        registry.RegisterActiveTurn("running", "turn-1");
+
+        var sessions = await manager.ListManagedSessionsAsync(["tracked", "tracked", "forgotten"], "selected", default);
+
+        Assert.Equal(3, sessions.Count);
+        Assert.All(sessions, session => Assert.Equal(workspace.Path, session.WorkingDirectory));
+        Assert.Equal("earlier", sessions.Single(session => session.Id == "tracked").LastTurnCloseout?.TurnId);
+        Assert.Equal("Session selected", sessions.Single(session => session.Id == "selected").Name);
+        Assert.Equal(CodexSessionStatus.Running, sessions.Single(session => session.Id == "running").Status);
+        Assert.Equal("history", Assert.Single(await manager.ListSessionsAsync(default)).Id);
+        Assert.True(registry.TryClearActiveTurn("running", "turn-1"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ManagedPickerResolvesAnImportedSessionByIdWithoutListingHistory(bool settingsOnly)
+    {
+        using TemporaryDirectory dataRoot = TemporaryDirectory.Create();
+        using TemporaryDirectory workspace = TemporaryDirectory.Create();
+        var options = CreateTelegramOptions(dataRoot.Path, workspace.Path);
+        string id = Guid.NewGuid().ToString();
+        if (settingsOnly)
+        {
+            await new CodexThreadManifestStore(options, TimeProvider.System).GetOrCreateAsync(id, default);
+        }
+        ScriptedCodexRuntimeClient client = new();
+        client.QueueReadThreadSnapshot(id, CreateSnapshot(id, "Imported", workspace.Path));
+        client.QueueListThreadsResult(new CodexThreadListResult { Threads = [CreateSummary("history", "Older", "", workspace.Path)] });
+        await using var registry = CreateRegistry(new RecordingRuntimeClientFactory(client));
+        var manager = CreateSessionManager(CreateGateway(options, registry), registry, options, NullCodexSessionEventLog.Instance);
+
+        var session = Assert.Single(await manager.ListManagedSessionsAsync([], id, default));
+
+        Assert.Equal("Imported", session.Name);
+        Assert.Equal(id, session.Id);
+        Assert.Equal("history", Assert.Single(await manager.ListSessionsAsync(default)).Id);
+    }
+
+    [Fact]
+    public async Task ManagedPickerFillsMissingRecordsWithoutAddingUnrelatedOrForgottenThreads()
+    {
+        using TemporaryDirectory dataRoot = TemporaryDirectory.Create();
+        using TemporaryDirectory workspace = TemporaryDirectory.Create();
+        var options = CreateTelegramOptions(dataRoot.Path, workspace.Path);
+        using var state = new TelegramBotStateStore(options);
+        await state.ForgetSessionAsync("forgotten", default);
+        ScriptedCodexRuntimeClient client = new();
+        client.QueueListThreadsResult(new CodexThreadListResult
+        {
+            Threads = [
+                CreateSummary("managed", "Managed", "", workspace.Path),
+                CreateSummary("active", "Selected", "", workspace.Path),
+                CreateSummary("unrelated", "Unrelated", "", workspace.Path),
+                CreateSummary("forgotten", "Hidden", "", workspace.Path),
+            ],
+        });
+        await using var registry = CreateRegistry(new RecordingRuntimeClientFactory(client));
+        var manager = CreateSessionManager(CreateGateway(options, registry), registry, options, NullCodexSessionEventLog.Instance, state);
+
+        var sessions = await manager.ListManagedSessionsAsync(["managed", "forgotten"], "active", default);
+
+        Assert.Equal(["active", "managed"], sessions.Select(session => session.Id).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public async Task ListSessionsAsync_UsesCloseoutProjectionForLastActivityAndOrdering()
     {
         using TemporaryDirectory dataRoot = TemporaryDirectory.Create();
@@ -475,12 +618,13 @@ public sealed class CodexGatewayTests
         CodexGateway gateway,
         CodexSessionRuntimeRegistry registry,
         IOptions<CodexTelegramOptions> telegramOptions,
-        ICodexSessionEventLog eventLog)
+        ICodexSessionEventLog eventLog,
+        TelegramBotStateStore? state = null)
         => new(
             gateway,
             registry,
             new CodexThreadManifestStore(telegramOptions, TimeProvider.System),
-            new TelegramBotStateStore(telegramOptions),
+            state ?? new TelegramBotStateStore(telegramOptions),
             eventLog,
             Microsoft.Extensions.Options.Options.Create(new TelegramBotOptions()),
             telegramOptions);

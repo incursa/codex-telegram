@@ -166,6 +166,6 @@ Keep the README user-facing. Put source, test, and contribution workflow details
 Ownership boundaries matter when changing docs:
 
 1. The app owns command parsing, callback behavior, and `/help`.
-2. Guided setup may apply the app-owned command list and menu button through the Bot API once; BotFather remains the manual path for profile text, privacy/group settings, and skipped/failed operations. There is no background synchronization.
+2. Keep Telegram setup explicit. The wizard can apply menu, profile and private group defaults. Private operator chat can refresh only the shared menu. Preserve Mini App buttons, check existing settings, and document fallbacks in [BotFather setup](botfather.md).
 3. `CodexTelegram:Mode` owns workspace scope (`GeneralPurpose` or `Repository`), while `TelegramOutput:PresentationMode` owns Telegram output presentation.
 4. Use slash-command fallbacks in examples when a button or command picker may be unavailable.

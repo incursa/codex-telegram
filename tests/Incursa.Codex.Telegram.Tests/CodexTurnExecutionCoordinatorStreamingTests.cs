@@ -60,10 +60,9 @@ public sealed class CodexTurnExecutionCoordinatorStreamingTests
         await coordinator.StartAsync(thread, [], new CodexTurnOptions(), CancellationToken.None);
 
         SentTelegramMessage card = Assert.Single(sender.Sent);
-        Assert.StartsWith("--- live card: working ---", card.Text, StringComparison.Ordinal);
-        Assert.EndsWith("--- end live card ---", card.Text, StringComparison.Ordinal);
-        Assert.Contains("Codex is working", card.Text);
-        Assert.Contains("Updates 0 | Progress 1", card.Text);
+        Assert.StartsWith("Working · ", card.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Progress", card.Text);
+        Assert.DoesNotContain("---", card.Text);
         Assert.DoesNotContain("Activity:", card.Text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Mode:", card.Text, StringComparison.OrdinalIgnoreCase);
 

@@ -8,6 +8,22 @@ This app is a standalone console process. It does not execute package-manager or
 
 For normal project/session usage after the process is running, use [usage.md](usage.md).
 
+## Machine controls
+
+In Telegram the designated private operator manages CLI setup, host upgrades and worker admission. With one allowed user the bot selects that user. For multiple users, set `TelegramBot:RuntimeOperatorUserId` to an allowed user ID. Use `/workers` for the local machine and coordinator roster. Remote controls require a current heartbeat, a configured control endpoint and admission under `CodexTelegram:Coordinator:AllowedWorkerIds`. Refresh the roster if a machine restarts or its state changes. A drain affects new leases. Existing sessions and active leases continue.
+
+## CLI maintenance
+
+`/runtime status` is local. `/runtime check` also queries the stable version of the [official CLI package](https://github.com/openai/codex#installation) on the npm registry. Use `/runtime help` for the commands. These controls are restricted to the designated operator’s private chat.
+
+- For automatic checks, set `TelegramBot:CheckCliUpdatesDaily` to `true` and restart. With Telegram enabled the bot checks stable version metadata on startup and every 24 hours. The private operator sees the latest result on `/home` and `/runtime status`. Disabled by default. Checks never install software, interrupt work or send unsolicited messages.
+- Use `/runtime upgrade confirm` after active turns, worker leases and queued prompts finish. First install, repair, browser sign-in and rollback also require no active turns or leases. A pending queue can be preserved through recovery. Stop new submissions while doing maintenance.
+- Install and upgrade fetch the platform package for x64 or Arm64 on Windows, Linux or macOS. They check the registry SHA-512 digest, version, sign-in state and app-server startup. A previously signed-in installation must still report credentials. A failed check leaves the selection unchanged. Retry after checking network access to `registry.npmjs.org`, disk space, executable permissions and local CLI configuration.
+- A verified copy is selected under `DataRoot/runtime` for the next start. The running bot stays pinned to its original binary. Wait for the queue and turns to finish before restarting. Keep the same profile, OS identity and data root. Verify with `/runtime status`, `/status` and a short test turn. If an interrupted turn can’t be confirmed, inspect its history before sending more work.
+- Use `/runtime repair confirm` for a broken executable. Repair does not rewrite CLI settings or credentials. For a regression after switching versions, send `/runtime rollback confirm` and restart. The bot verifies the previous selection before switching back. Keep the external executable available if it was the previous installation.
+- The managed selection takes precedence over external executable settings. If the selector is corrupt, stop the bot, back up the instance directory and move `runtime/selection.json` aside to restore external discovery. Keep the private installation directories until recovery is verified. Remove obsolete copies only while stopped and after checking the current and previous IDs. Protect this directory from other users and workspace writes.
+- `/update` belongs to the separate bot host updater. It does not change the CLI.
+
 ## Host Updates
 
 Host updates are disabled by default. Enable `CodexTelegram:HostUpdate:Enabled` only when an operator-owned updater is watching the configured request path. The bot never executes `apt`, `dpkg`, `systemctl`, a shell command, or an arbitrary path supplied through Telegram.
@@ -133,6 +149,8 @@ If the app is supervised by a service manager, stop it through that service mana
 4. Confirm it loads the expected `CodexTelegram:Workspace:DataRoot`.
 5. In Telegram, run `/project current` and `/status`.
 
+A queued send has a durable attempt ID until acceptance. If the process stops during dispatch, check `/panel`, `/tail` and `/queue` in the originating conversation. The bot holds that session’s remaining queue until the submitter resolves the uncertain attempt. Attachment files stay available for review. Keep the data root and attachment storage intact during recovery.
+
 The app rehydrates conversation-to-session follows from `telegram-state.json` on startup. It does not claim to resume an in-progress Codex turn after a process restart. Persisted `Accepted`, `Queued`, `Running`, and `WaitingForInput` supervision runs are reconciled to non-terminal `Unknown` with an explicit restart outcome code, so an operator can distinguish an interrupted process from confirmed Codex completion. The service never blindly resends an ambiguous side-effecting command.
 
 ## Local State
@@ -178,7 +196,7 @@ For groups and forum topics:
 3. Keep Telegram privacy mode enabled unless ordinary group-root text should route to Codex.
 4. Grant topic-management rights only if `/topic new` is part of the supported workflow.
 
-The app owns runtime commands and `/help`. Guided setup can apply the app-owned command list and menu button through the Bot API, but there is no background profile/command synchronization. Apply [botfather.md](botfather.md) manually for profile text, privacy/group settings, or skipped/failed operations, and retain slash commands as the fallback when Telegram's picker is stale.
+Refresh the default commands and Menu button from **Settings** in the operator's private chat. For profile and privacy settings, use **Telegram setup** in the terminal. Use **Commands and Menu only** on group bots because private setup disables group joins and enables privacy. Existing Mini App buttons stay in place. See [BotFather setup](botfather.md) for retry and manual steps.
 
 Group and forum messages require both an allowed user and a trusted chat.
 

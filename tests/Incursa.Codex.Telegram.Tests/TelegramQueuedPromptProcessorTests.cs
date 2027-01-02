@@ -23,16 +23,33 @@ public sealed class TelegramQueuedPromptProcessorTests
     }
 
     [Fact]
-    public async Task ProcessNextAsync_StartsQueuedTextPromptAndFollowsThread()
+    public async Task LookupFailurePreservesPendingPromptForRecovery()
     {
         using ProcessorHarness harness = ProcessorHarness.Create();
         TelegramQueuedPrompt prompt = CreatePrompt("prompt-1", "thread-1", "queued text");
+        await EnqueueSelectedPromptAsync(harness, prompt);
+        harness.SessionManager.Unavailable = true;
+        await Assert.ThrowsAsync<FileNotFoundException>(() => harness.Processor.ProcessNextAsync(CancellationToken.None));
+        Assert.Equal(prompt.Id, Assert.Single(await harness.StateStore.ListQueuedPromptsAsync(null, null, default)).Id);
+        harness.SessionManager.Unavailable = false;
+        harness.SessionManager.Sessions.Add(CreateSession("thread-1"));
+        Assert.True(await harness.Processor.ProcessNextAsync(default));
+        Assert.Single(harness.SessionManager.TextSends);
+    }
+
+    [Fact]
+    public async Task ProcessNextAsync_StartsQueuedTextPromptAndFollowsThread()
+    {
+        var reactions = new TelegramTurnReactionRegistry();
+        using ProcessorHarness harness = ProcessorHarness.Create(reactions);
+        TelegramQueuedPrompt prompt = CreatePrompt("prompt-1", "thread-1", "queued text") with { SourceMessageId = 87 };
         harness.SessionManager.Sessions.Add(CreateSession("thread-1"));
         await EnqueueSelectedPromptAsync(harness, prompt);
 
         bool processed = await harness.Processor.ProcessNextAsync(CancellationToken.None);
 
         Assert.True(processed);
+        Assert.Equal(87, reactions.TryTake("thread-1", "turn-1")?.MessageId);
         Assert.Equal([("thread-1", "queued text")], harness.SessionManager.TextSends);
         Assert.Contains(prompt.ConversationScope, harness.FollowRegistry.GetTargets("thread-1"));
         Assert.Empty(harness.Sender.Sent);
@@ -339,7 +356,7 @@ public sealed class TelegramQueuedPromptProcessorTests
     }
 
     [Fact]
-    public async Task ProcessNextAsync_ReportsFailureAndRemovesPromptWhenSendFails()
+    public async Task ProcessNextAsync_PreservesUnknownSendAndBlocksReplay()
     {
         using ProcessorHarness harness = ProcessorHarness.Create();
         string documentPath = Path.Combine(harness.Temp.Path, "failing.bin");
@@ -361,10 +378,10 @@ public sealed class TelegramQueuedPromptProcessorTests
         Assert.True(processed);
         SentTelegramMessage sent = Assert.Single(harness.Sender.Sent);
         Assert.Contains("Queued message for Failing session failed to start", sent.Text);
-        Assert.Contains("codex unavailable", sent.Text);
-        TelegramConversationState state = Assert.Single(await harness.StateStore.ListConversationStatesAsync(CancellationToken.None));
-        Assert.Equal(0, state.QueuedPromptCount);
-        Assert.False(File.Exists(documentPath));
+        Assert.Contains("/queue", sent.Text);
+        Assert.NotNull(Assert.Single(await harness.StateStore.ListQueuedPromptsAsync(null, null, default)).DispatchId);
+        Assert.False(await harness.Processor.ProcessNextAsync(default));
+        Assert.True(File.Exists(documentPath));
     }
 
     private static async Task EnqueueSelectedPromptAsync(ProcessorHarness harness, TelegramQueuedPrompt prompt)
@@ -444,7 +461,7 @@ public sealed class TelegramQueuedPromptProcessorTests
 
         public TelegramQueuedPromptProcessor Processor { get; }
 
-        public static ProcessorHarness Create()
+        public static ProcessorHarness Create(ITelegramTurnReactionRegistry? reactions = null)
         {
             TemporaryDirectory temp = TemporaryDirectory.Create();
             TelegramBotStateStore stateStore = new(Microsoft.Extensions.Options.Options.Create(new CodexTelegramOptions
@@ -470,7 +487,7 @@ public sealed class TelegramQueuedPromptProcessorTests
                 outboundQueue,
                 sender,
                 NullTelegramDebugTraceStore.Instance,
-                NullLogger<TelegramQueuedPromptProcessor>.Instance);
+                NullLogger<TelegramQueuedPromptProcessor>.Instance, reactionRegistry: reactions);
 
             return new ProcessorHarness(
                 temp,
@@ -512,8 +529,10 @@ public sealed class TelegramQueuedPromptProcessorTests
         public Task<CodexSessionSummary> CreateSessionAsync(CreateCodexSessionRequest request, CancellationToken cancellationToken)
             => throw new NotSupportedException();
 
+        public bool Unavailable { get; set; }
+
         public Task<CodexSessionSummary?> GetSessionAsync(string sessionId, CancellationToken cancellationToken)
-            => Task.FromResult(Sessions.FirstOrDefault(session => string.Equals(session.Id, sessionId, StringComparison.OrdinalIgnoreCase)));
+            => Unavailable ? throw new FileNotFoundException() : Task.FromResult(Sessions.FirstOrDefault(session => string.Equals(session.Id, sessionId, StringComparison.OrdinalIgnoreCase)));
 
         public Task<CodexThreadExecutionVm> SendAsync(string sessionId, string input, CancellationToken cancellationToken)
         {

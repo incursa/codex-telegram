@@ -50,22 +50,11 @@ Use a Unix path on Linux/macOS:
 
 ### `/help`
 
-Shows the built-in command summary and navigation buttons.
+Opens help by task. Choose **Commands** or send `/help all` for the longer command list. The list depends on workspace mode and operator access.
 
-Syntax:
+### `/home`, `/menu` and `/start`
 
-```text
-/help
-```
-
-Expected behavior:
-
-1. Replies with the supported command list.
-2. Adds navigation buttons for `Sessions`, `Projects`, and `Help` in general-purpose mode, or `Sessions`, `Repository`, and `Help` in repository mode.
-
-### `/home`
-
-Shows the mode, safe repository/project label, active conversation/session, and the next useful action. Sending ordinary text from a private chat with no selected session creates the appropriate session automatically.
+Open the [chat menu](menus.md#home) to start or switch sessions, review pending work and change settings. Use **Session** or `/status` to check progress. The private operator can use **Settings** then **Update bot menu** to preview and apply the default Telegram command picker. This is separate from a bot update.
 
 ### `/repo`
 
@@ -266,9 +255,9 @@ Expected behavior:
 4. `live` uses an editable live turn card for progress/update events while final output remains durable Telegram history.
 5. `balanced` publishes concise lifecycle/tool milestones and sparse still-working pulses for routine progress while final output remains durable.
 6. `milestones` and `milestone` are aliases for `balanced`.
-7. `final` suppresses normal progress/update chatter and sends final output, errors, approval requests, and artifacts.
+7. `final` shows typing during local work and sends the answer, questions, errors and files. Use `/send <text>` to skip the input draft. Reasoning effort stays the same.
 8. `reset` clears the runtime override and returns to `TelegramOutput:PresentationMode`.
-9. The same choices are available from the `Output Mode` button on session cards.
+9. Only the designated operator can change the style, in private chat. Open **Settings** then **Reply style** to change it for all chats.
 
 `TelegramOutput:PresentationMode` is independent from `TelegramOutput:TextFormat`. The latter defaults to `PlainText`; set it to `SafeMarkdownV2` for the constrained formatter described in [usage.md](usage.md). A runtime `/output mode` override does not change text format.
 
@@ -287,11 +276,11 @@ Syntax:
 
 Expected behavior:
 
-1. `updates` shows user-facing normalized events and omits low-value progress noise.
+1. `updates` shows up to four recent, distinct activities. It skips streamed text fragments and groups repeated delivery events.
 2. `progress` shows retained progress history when progress capture is enabled or summarized.
-3. `full` shows all retained operational events for the turn.
+3. `full` shows up to 40 recent events for the turn.
 4. `final` shows retained final-response events.
-5. The `Show Updates`, `Show Progress`, `Show Full Turn`, and `Final` buttons use the same operational history path for the selected session.
+5. The `Updates`, `Progress`, `Full turn`, and `Final` buttons use the same operational history path for the selected session.
 6. Use the slash form with an explicit `turnId` when inspecting an older turn; button payloads stay compact for Telegram callback limits.
 7. Operational history is not full debug capture. Use `/debug capture full on` when raw Telegram/Codex interface traffic is needed.
 
@@ -309,7 +298,7 @@ Expected behavior:
 
 1. Lists projects stored in local state.
 2. Marks the active project for this Telegram conversation.
-3. Adds `Use` buttons when projects are available.
+3. Shows five named project buttons per page and hides local paths.
 
 ### `/project add <path>`
 
@@ -373,7 +362,7 @@ Syntax:
 
 Expected behavior:
 
-1. Shows project name/key/path when a project is selected.
+1. Shows the selected project name.
 2. Gives selection guidance when no project is active.
 
 ### `/new [name]`
@@ -395,11 +384,11 @@ Example:
 
 Expected behavior:
 
-1. Requires an active project.
+1. Uses the selected project. When the project list is empty, the private operator can start in the default folder from setup if it exists and is within the allowed workspace. A stale project selection still requires review.
 2. Creates a Codex session with the supplied name, or an auto-generated project-based name when omitted.
 3. Selects it for the current conversation.
 4. Starts following live output for that session.
-5. Includes a compact `Rate limits` line when Codex account data is available quickly.
+5. Shows remaining usage when Codex account data is available quickly.
 
 ### Plain Text Message
 
@@ -418,7 +407,7 @@ Expected behavior:
 3. Sends attachments with the prompt when attachments are present.
 4. With the default `TelegramInput:DefaultCaptureMode` of `BundleAlways`, creates or updates an editable input bundle before starting Codex.
 5. If an operator chooses `ImmediateText`, very long plain-text messages still open an input bundle before a turn starts, which keeps Telegram-split prompts together.
-6. While capturing, the input bundle card keeps the session, selected action, auto-dispatch timing, text and attachment counts, a short preview, and the current useful actions, such as Send now, Queue next, Steer current turn, Add more, Clear, and Cancel. When dispatch starts, it changes to `Bundle submitted` and removes its buttons; completion changes it to a terminal status without repeating the prompt.
+6. While capturing, the input bundle card keeps the session, auto-dispatch timing, text and attachment counts, a short preview, and the current useful actions, such as Send now, Queue next, Steer now, Add more, Clear, and Cancel. When dispatch starts, it changes to `Sending…` and removes its buttons; completion changes it to a terminal status without repeating the prompt.
 7. If `TelegramInput:AutoDispatchAfterSeconds` is greater than 0, an open bundle is automatically sent or queued after that many idle seconds with no new captured input.
 8. Telegram albums/media groups are debounced by `TelegramInput:MediaGroupDebounceMilliseconds` and forwarded as one inbound bundle candidate with all collected media.
 9. Slash commands remain available as fallbacks.
@@ -581,9 +570,9 @@ Syntax:
 Expected behavior:
 
 1. Lists active and recently managed sessions.
-2. Marks the active session with `*`.
-3. Shows status and relative last activity.
-4. Adds `Use` buttons for listed sessions.
+2. Marks the active session with a check mark.
+3. Shows status or relative last activity.
+4. Tap a session name to switch to it. Use **Next** for another page.
 
 ### `/sessions all [count]`
 
@@ -607,7 +596,7 @@ Expected behavior:
 
 1. Includes older idle history.
 2. Clamps the count to the supported range.
-3. Adds `Use` buttons for listed sessions.
+3. Tap a session name to switch to it. Use **Next** for another page.
 
 ### `/use <sessionId>`
 
@@ -648,9 +637,21 @@ Expected behavior:
 1. Defaults to the active session.
 2. Renders a concise snapshot with active state, current activity, elapsed time when active, queued prompt count, pending Telegram delivery when relevant, output mode, model, and last activity.
 3. Keeps trace IDs, working directories, detailed delivery counters, and closeout bodies out of the default snapshot; use `/debug`, `/trace`, `/outbound`, or `/turn` when you need that detail.
-4. Includes a compact `Rate limits` line with five-hour and weekly block percentages and reset times when Codex account data is available.
-5. Shows the last turn closeout when the current process has observed one, including missing-final-response warnings for streamed assistant text.
-6. Includes buttons for Send/Add Input, Steer, Queue, Refresh, Tail/History, Debug/Trace, Model, Thinking, and Stop/Cancel.
+4. Shows remaining usage with five-hour and weekly block percentages and reset times when Codex account data is available.
+5. Warns if the previous turn ended without a final response.
+6. Shows actions for the current state, including **Steer** and **Queue next** during work. Open **More** for model and thinking, reply style, usage, updates and diagnostics. **Stop session** asks before stopping the selected session and clearing queued work.
+
+### `/live`
+
+Bring the current live card to the bottom of the private chat. This needs an active local turn in the selected session with **Live card** enabled. It doesn't resend the prompt or change the reply style. You can also choose **Session** then **Live here**. See [live card behavior](menus.md#live-turn-card) for automatic moves.
+
+### `/panel`
+
+Opens the selected session in private chat. **Approvals** under **More** shows a pending plan question and recorded decisions. **Interrupt and pause queue** holds queued messages while interrupting the current local turn. To recover a missing progress card, use **More** then **Restore live card** while that turn is still running.
+
+### `/runtime` and `/workers`
+
+In the operator's private chat, use `/runtime` to check CLI readiness and sign-in, `/runtime check` to check the latest stable version, or `/runtime help` for installation and recovery. Use `/workers` to inspect machine capacity and confirm a drain or resume. See [operations](operations.md) for host requirements. Bot package updates use `/update`.
 
 ### `/handoff [sessionId]`
 
@@ -795,10 +796,10 @@ Syntax:
 Expected behavior:
 
 1. Shows current model and thinking effort.
-2. Includes a compact `Rate limits` line when Codex account data is available quickly.
-3. Shows available thinking efforts when known.
+2. Shows remaining usage when Codex account data is available quickly.
+3. Open **Thinking** from the session options to choose an effort.
 4. Shows up to eight model buttons when available.
-5. Marks the selected model with `[x]`.
+5. Marks the selected model with a check mark.
 
 ### `/model [model] [thinking <effort>]`
 
@@ -835,7 +836,7 @@ Expected behavior:
 1. Updates the selected session settings.
 2. Leaves unspecified values unchanged.
 3. Returns the updated model settings.
-4. Includes a compact `Rate limits` line when Codex account data is available quickly.
+4. Shows remaining usage when Codex account data is available quickly.
 5. Rejects invalid model or effort values reported by Codex.
 
 ### `/thinking`
@@ -852,7 +853,7 @@ Expected behavior:
 
 1. Shows current model and thinking effort.
 2. Shows available thinking-effort buttons when known.
-3. Marks the selected effort with `[x]`.
+3. Marks the selected effort with a check mark.
 4. Controls the standard thinking effort for active turns; the bootstrap `Codex runtime` menu exposes a separate plan-mode thinking default.
 
 ### `/thinking <effort>`
@@ -1237,5 +1238,5 @@ Expected behavior:
 3. Telegram output is rate-limited but queued text items are sent as separate messages.
 4. Long individual outputs may still be split into multiple Telegram chunks.
 5. Assistant output is sent as durable Telegram messages/chunks, not by continuously editing the live status card.
-6. Completed turns append a standalone `~~ fin ~~` marker after final output.
+6. Final answers arrive without a separate end marker. Use `/tail` if a reply appears incomplete.
 7. `/tail`, `/history`, and `/trace` are the authoritative paths when Telegram scrollback or edited cards are not enough.

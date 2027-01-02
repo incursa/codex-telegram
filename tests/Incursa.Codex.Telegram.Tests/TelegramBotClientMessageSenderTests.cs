@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Incursa.Codex.Telegram.Options;
 using Incursa.Codex.Telegram.Telegram;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -11,6 +12,51 @@ namespace Incursa.Codex.Telegram.Tests;
 
 public sealed class TelegramBotClientMessageSenderTests
 {
+    [Theory]
+    [InlineData(TelegramTextFormat.PlainText)]
+    [InlineData(TelegramTextFormat.SafeMarkdownV2)]
+    public async Task MovedProgressSendsWithoutSoundInEitherFormat(TelegramTextFormat format)
+    {
+        FormattedFakeTelegramBotApiClient client = new();
+        IFormattedTelegramBotMessageSender sender = CreateSender(client);
+        int? id = await sender.SendTextMessageAndGetIdAsync(new(1234, null), "Working · 2m", [], default, null, format, silent: true);
+        Assert.Equal(4001, id);
+        Assert.True(client.LastSendSilent);
+    }
+
+    [Fact]
+    public async Task HandlerInterfaceReturnsRealCardIdAndRemovesDraftButtonsInPlace()
+    {
+        FakeTelegramBotApiClient client = new();
+        ITelegramBotMessageSender sender = CreateSender(client);
+        TelegramConversationScope chat = new(1234, null);
+        int? id = await sender.SendTextMessageAndGetIdAsync(chat, "Draft", [[new("Send now", "bsend:draft")]], default);
+        Assert.Equal(1001, id);
+        Assert.Equal(id, await sender.EditTextMessageOrSendReplacementAsync(chat, id.Value, "Sending…", [], default));
+        Assert.Equal(id, await sender.EditTextMessageOrSendReplacementAsync(chat, id.Value, "Sent to Codex", [], default));
+        Assert.Single(client.SentMessages);
+        Assert.Equal(2, client.EditedMessages.Count);
+        Assert.All(client.EditedMessages, item =>
+        {
+            Assert.Equal(id, item.MessageId);
+            Assert.Empty(item.ReplyMarkup!.InlineKeyboard);
+        });
+    }
+
+    [Fact]
+    public async Task HandlerInterfaceDistinguishesStrictEditsFromReplacements()
+    {
+        FakeTelegramBotApiClient client = new();
+        ITelegramBotMessageSender sender = CreateSender(client);
+        TelegramConversationScope chat = new(1234, null);
+        client.EditFailures.Enqueue(new InvalidOperationException());
+        Assert.False(await sender.TryEditTextMessageAsync(chat, 42, "Working", [], default));
+        Assert.Empty(client.SentMessages);
+        client.EditFailures.Enqueue(new InvalidOperationException());
+        Assert.Equal(1001, await sender.EditTextMessageOrSendReplacementAsync(chat, 42, "Draft", [], default));
+        Assert.Single(client.SentMessages);
+    }
+
     [Fact]
     public async Task SendTextMessageAsync_WhenDisabledDoesNotCallTelegram()
     {
@@ -222,6 +268,54 @@ public sealed class TelegramBotClientMessageSenderTests
         SentTelegramApiMessage fallback = Assert.Single(client.SentMessages);
         Assert.Equal("Received. Working on it.", fallback.Text);
         Assert.Single(client.Reactions);
+    }
+
+    [Fact]
+    public async Task FinalOnlyKeepsTypingWhenReactionsFailAndRestoresFallbackAfterReset()
+    {
+        using var services = new ServiceCollection().AddOptions().BuildServiceProvider();
+        var mode = new TelegramOutputModeState(services.GetRequiredService<IOptionsMonitor<TelegramOutputOptions>>());
+        FakeTelegramBotApiClient client = new();
+        TelegramBotClientMessageSender sender = new(
+            new TelegramBotOptions { Enabled = true },
+            NullLogger<TelegramBotClientMessageSender>.Instance,
+            client,
+            outputMode: mode);
+        TelegramConversationScope scope = new(1234, 55);
+        mode.SetRuntimeMode(TelegramOutputPresentationMode.FinalOnly);
+        client.ReactionFailures.Enqueue(new InvalidOperationException("reactions are disabled"));
+        await sender.AcknowledgeMessageAsync(new(scope, 42, null), default);
+        await sender.SendTypingActionAsync(scope, default);
+
+        Assert.Empty(client.SentMessages);
+        Assert.Single(client.Reactions);
+        Assert.Equal(2, client.ChatActions.Count);
+        Assert.All(client.ChatActions, action =>
+        {
+            Assert.Equal(TelegramChatActivity.Typing, action.Activity);
+            Assert.Equal(scope.MessageThreadId, action.MessageThreadId);
+        });
+
+        mode.ClearRuntimeMode();
+        client.ReactionFailures.Enqueue(new InvalidOperationException("reactions are disabled"));
+        await sender.AcknowledgeMessageAsync(new(scope, 43, null), default);
+        Assert.Equal("Received. Working on it.", Assert.Single(client.SentMessages).Text);
+    }
+
+    [Fact]
+    public async Task TypingIsBestEffortAndRespectsCallerCancellation()
+    {
+        FakeTelegramBotApiClient client = new();
+        TelegramBotClientMessageSender sender = CreateSender(client);
+        TelegramConversationScope scope = new(1234, null);
+        client.ChatActionFailures.Enqueue(new OperationCanceledException("typing timed out"));
+        await sender.SendTypingActionAsync(scope, default);
+        await sender.SendTypingActionAsync(scope, default);
+        Assert.Equal(2, client.ChatActions.Count);
+        Assert.Empty(client.SentMessages);
+        using CancellationTokenSource cancellation = new();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sender.SendTypingActionAsync(scope, cancellation.Token));
     }
 
     [Fact]
@@ -932,6 +1026,8 @@ public sealed class TelegramBotClientMessageSenderTests
 
         public Queue<Exception> ReactionFailures { get; } = new();
 
+        public Queue<Exception> ChatActionFailures { get; } = new();
+
         public Task<int> SendMessageAsync(
             long chatId,
             string text,
@@ -978,7 +1074,12 @@ public sealed class TelegramBotClientMessageSenderTests
 
         public Task SendChatActionAsync(long chatId, int? messageThreadId, TelegramChatActivity activity, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ChatActions.Add(new TelegramChatAction(chatId, messageThreadId, activity));
+            if (ChatActionFailures.TryDequeue(out Exception? failure))
+            {
+                throw failure;
+            }
             return Task.CompletedTask;
         }
 
@@ -1028,6 +1129,8 @@ public sealed class TelegramBotClientMessageSenderTests
 
     private sealed class FormattedFakeTelegramBotApiClient : FakeTelegramBotApiClient, IFormattedTelegramBotApiClient
     {
+        public bool LastSendSilent { get; private set; }
+
         public List<FormattedTelegramApiMessage> FormattedSentMessages { get; } = [];
 
         public List<FormattedTelegramApiMessage> FormattedEditedMessages { get; } = [];
@@ -1038,8 +1141,10 @@ public sealed class TelegramBotClientMessageSenderTests
             TelegramTextFormat textFormat,
             InlineKeyboardMarkup? replyMarkup,
             int? messageThreadId,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool silent = false)
         {
+            LastSendSilent = silent;
             int messageId = 4000 + FormattedSentMessages.Count + 1;
             FormattedSentMessages.Add(new FormattedTelegramApiMessage(messageId, chatId, text, textFormat));
             return Task.FromResult(messageId);

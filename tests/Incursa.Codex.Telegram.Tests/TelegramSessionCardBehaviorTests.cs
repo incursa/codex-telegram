@@ -20,12 +20,12 @@ public sealed class TelegramSessionCardBehaviorTests
         Assert.Equal(TelegramSessionUiState.Idle, behavior.State);
         Assert.Equal("Ready", behavior.StateText);
         Assert.Equal(
-            ["Send / Add Input", "Tail / History", "Debug / Trace", "Output Mode", "Show Updates", "Model", "Thinking"],
+            ["Add input", "History"],
             Flatten(behavior.Buttons));
     }
 
     [Fact]
-    public void Resolve_WhenActiveTurn_ShowsSteerQueueAndStop()
+    public void Resolve_WhenActiveTurn_ShowsSteerAndQueue()
     {
         CodexSessionSummary session = CreateSession(CodexSessionStatus.Running);
 
@@ -37,9 +37,9 @@ public sealed class TelegramSessionCardBehaviorTests
             diagnostics: EmptyDiagnostics(session.Id));
 
         Assert.Equal(TelegramSessionUiState.Working, behavior.State);
-        Assert.Equal("Codex is working", behavior.StateText);
+        Assert.Equal("Working", behavior.StateText);
         Assert.Equal(
-            ["Steer", "Queue next", "Stop / Cancel", "Tail / History", "Debug / Trace", "Output Mode", "Show Updates", "Model", "Thinking"],
+            ["Steer", "Queue next"],
             Flatten(behavior.Buttons));
     }
 
@@ -72,9 +72,9 @@ public sealed class TelegramSessionCardBehaviorTests
             });
 
         Assert.Equal(TelegramSessionUiState.Draining, behavior.State);
-        Assert.Equal("Codex finished; sending remaining Telegram output", behavior.StateText);
+        Assert.Equal("Finished · Sending remaining replies", behavior.StateText);
         Assert.Equal(
-            ["Status / Refresh", "Queue next", "Tail / History", "Debug / Trace", "Output Mode", "Show Updates", "Model", "Thinking"],
+            ["Queue next"],
             Flatten(behavior.Buttons));
     }
 
@@ -95,9 +95,9 @@ public sealed class TelegramSessionCardBehaviorTests
             });
 
         Assert.Equal(TelegramSessionUiState.Interrupted, behavior.State);
-        Assert.Equal("Codex interrupted", behavior.StateText);
+        Assert.Equal("Interrupted", behavior.StateText);
         Assert.Equal(
-            ["Send / Add Input", "Tail / History", "Debug / Trace", "Output Mode", "Show Updates", "Model", "Thinking"],
+            ["Add input", "History"],
             Flatten(behavior.Buttons));
     }
 

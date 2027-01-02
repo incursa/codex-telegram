@@ -77,6 +77,12 @@ public static class TelegramBotLimits
 /// </summary>
 public sealed class TelegramBotOptions
 {
+    /// <summary>Allowed user who controls local CLI setup. Defaults to the sole allowed user.</summary>
+    public long? RuntimeOperatorUserId { get; set; }
+
+    /// <summary>Check stable CLI metadata at startup and daily without downloading a package.</summary>
+    public bool CheckCliUpdatesDaily { get; set; }
+
     /// <summary>
     /// Gets or sets a value indicating whether Telegram polling is enabled.
     /// </summary>

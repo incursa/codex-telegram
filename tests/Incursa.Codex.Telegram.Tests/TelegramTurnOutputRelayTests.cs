@@ -57,7 +57,7 @@ public sealed class TelegramTurnOutputRelayTests
 
         SentTelegramMessage card = Assert.Single(sender.Sent);
         Assert.Equal(conversation, card.Conversation);
-        Assert.Contains("Codex is working", card.Text);
+        Assert.StartsWith("Working · ", card.Text);
         Assert.Contains(conversation, followRegistry.GetTargets("thread-1"));
         Assert.Empty(queue.Messages);
     }
@@ -82,9 +82,173 @@ public sealed class TelegramTurnOutputRelayTests
 
         SentTelegramMessage card = Assert.Single(sender.Sent);
         AssertLiveCardShell(card.Text);
-        Assert.Contains("Codex is working", card.Text);
-        Assert.Contains("Updates 0 | Progress 1", card.Text);
+        Assert.StartsWith("Working · ", card.Text);
+        Assert.DoesNotContain("Progress", card.Text);
         Assert.Empty(queue.Messages);
+    }
+
+    [Theory]
+    [InlineData(TelegramOutputPresentationMode.Compact)]
+    [InlineData(TelegramOutputPresentationMode.Balanced)]
+    [InlineData(TelegramOutputPresentationMode.LiveCard)]
+    [InlineData(TelegramOutputPresentationMode.FinalOnly)]
+    public async Task PreviewAndSuppressedDeltasNeverConsumeTheAnswer(TelegramOutputPresentationMode mode)
+    {
+        FakeOutboundTelegramQueue queue = new();
+        TestTelegramBotMessageSender sender = new();
+        var relay = CreateRelay(queue, FollowThread(), outputOptions: new TelegramOutputOptions
+        {
+            PresentationMode = mode,
+            TextFormat = TelegramTextFormat.SafeMarkdownV2,
+        }, messageSender: sender);
+        const string sentence = "The build passed.";
+        const string answer = sentence + "\n\n**Tests** also passed.";
+
+        await relay.PublishTurnEventAsync(CreateEntry(type: "item.agentMessage.delta", body: sentence), default);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "turn.finalResponse", body: answer), default);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "turn.completed", body: answer + "\n~~ fin ~~"), default);
+
+        var result = Assert.Single(queue.Messages);
+        Assert.Equal(answer, result.Text);
+        Assert.Equal(TelegramTextFormat.SafeMarkdownV2, result.TextFormat);
+        Assert.Equal(CodexOutboundMessageKind.Completion, result.Kind);
+        if (mode == TelegramOutputPresentationMode.LiveCard)
+        {
+            AssertLiveCardShell(Assert.Single(sender.Sent).Text);
+            AssertLiveCardShell(sender.Edited.Last().Text, "Done");
+            Assert.DoesNotContain("Tests", sender.Edited.Last().Text);
+        }
+        else
+        {
+            Assert.Empty(sender.Sent);
+            Assert.Empty(sender.Edited);
+        }
+    }
+
+    [Fact]
+    public async Task FinalOnlyFlushesTheFullStreamWhenCompletionHasNoBody()
+    {
+        FakeOutboundTelegramQueue queue = new();
+        var relay = CreateRelay(queue, FollowThread(), outputOptions: new TelegramOutputOptions
+        {
+            PresentationMode = TelegramOutputPresentationMode.FinalOnly,
+        });
+        await relay.PublishTurnEventAsync(CreateEntry(type: "item.agentMessage.delta", body: "The build passed."), default);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "item.agentMessage.delta", body: "\n\nMore."), default);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "turn.completed", body: null), default);
+        Assert.Equal("The build passed.\n\nMore.", Assert.Single(queue.Messages).Text);
+    }
+
+    [Fact]
+    public async Task QuietLiveCardShowsElapsedTimeAndStopsAfterCompletion()
+    {
+        FakeOutboundTelegramQueue queue = new();
+        TestTelegramBotMessageSender sender = new();
+        var relay = CreateRelay(queue, FollowThread(), outputOptions: new TelegramOutputOptions
+        {
+            PresentationMode = TelegramOutputPresentationMode.LiveCard,
+        }, messageSender: sender);
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-1", default);
+        var start = DateTimeOffset.UtcNow;
+        var interval = TimeSpan.FromSeconds(30);
+        await relay.PublishTimedPulseAsync("thread-1", "turn-1", start, start + interval, interval, default);
+        Assert.Equal("Working · 30s", Assert.Single(sender.Edited).Text);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "turn.completed", body: "Answer."), default);
+        await relay.PublishTimedPulseAsync("thread-1", "turn-1", start, start.AddMinutes(2), interval, default);
+        Assert.Single(sender.Sent);
+        Assert.Equal(2, sender.Edited.Count);
+        AssertLiveCardShell(sender.Edited.Last().Text, "Done");
+        Assert.Equal("Answer.", Assert.Single(queue.Messages).Text);
+
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-2", default);
+        Assert.Equal(2, sender.Sent.Count);
+        AssertLiveCardShell(sender.Sent.Last().Text);
+    }
+
+    [Fact]
+    public async Task PreviewKeepsWordsTogetherAndDoesNotExposeInternalCommandArguments()
+    {
+        FakeOutboundTelegramQueue queue = new();
+        TestTelegramBotMessageSender sender = new();
+        var relay = CreateRelay(queue, FollowThread(), outputOptions: new TelegramOutputOptions
+        {
+            PresentationMode = TelegramOutputPresentationMode.LiveCard,
+            LiveCardMinEditIntervalSeconds = 0,
+        }, messageSender: sender);
+
+        await relay.PublishTurnEventAsync(CreateEntry(type: "item.agentMessage.delta", body: "Checking"), default);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "item.agentMessage.delta", body: " the build."), default);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "item.agentMessage.delta", body: " N"), default);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "item.command", body: "internal data", isInternal: true,
+            metadata: new Dictionary<string, string?> { ["command"] = "private argument" }), default);
+
+        var card = sender.Edited.Last().Text;
+        Assert.Contains("Checking the build.", card);
+        Assert.Contains("Running a command", card);
+        Assert.DoesNotContain("private argument", card);
+        Assert.DoesNotContain("internal data", card);
+        Assert.Empty(queue.Messages);
+    }
+
+    [Fact]
+    public async Task PreviewTruncatesAtGraphemeBoundaries()
+    {
+        TestTelegramBotMessageSender sender = new();
+        var relay = CreateRelay(new FakeOutboundTelegramQueue(), FollowThread(), outputOptions: new TelegramOutputOptions
+        {
+            PresentationMode = TelegramOutputPresentationMode.LiveCard,
+        }, messageSender: sender);
+
+        var prefix = new string('a', 158);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "item.message", body: prefix + "\U0001F4C2more"), default);
+        Assert.EndsWith(prefix + "…", Assert.Single(sender.Sent).Text);
+    }
+
+    [Fact]
+    public async Task FailureShowsTheReasonWithoutProtocolDetails()
+    {
+        FakeOutboundTelegramQueue queue = new();
+        var relay = CreateRelay(queue, FollowThread(), outputOptions: new TelegramOutputOptions
+        {
+            PresentationMode = TelegramOutputPresentationMode.FinalOnly,
+        });
+        await relay.PublishTurnEventAsync(CreateEntry(type: "turn.failed", title: "Turn failed", severity: "danger",
+            subtitle: "Codex failure terminal event observed.", body: "The model is unavailable."), default);
+        Assert.Equal("Turn failed" + Environment.NewLine + "The model is unavailable.", Assert.Single(queue.Messages).Text);
+    }
+
+    [Fact]
+    public async Task BalancedAcknowledgesTheSameRequestOnlyOnce()
+    {
+        FakeOutboundTelegramQueue queue = new();
+        var relay = CreateRelay(queue, FollowThread(), outputOptions: new TelegramOutputOptions
+        {
+            PresentationMode = TelegramOutputPresentationMode.Balanced,
+        });
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-1", default);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "turn.started", title: "Turn started", body: null), default);
+        Assert.Equal("Working on it.", Assert.Single(queue.Messages).Text);
+    }
+
+    [Fact]
+    public async Task CardCallbacksFitTheTelegramByteLimitWithLongUnicodeSessionIds()
+    {
+        string id = string.Concat(Enumerable.Repeat("\U0001F4C2", 30));
+        var registry = new TelegramThreadFollowRegistry();
+        registry.FollowThread(new TelegramConversationScope(1234, 55), id);
+        TestTelegramBotMessageSender sender = new();
+        var relay = CreateRelay(new(), registry, outputOptions: new TelegramOutputOptions
+        {
+            PresentationMode = TelegramOutputPresentationMode.LiveCard,
+        }, messageSender: sender);
+        await relay.PublishTurnAcceptedAsync(id, "turn-1", default);
+        var buttons = Assert.Single(Assert.Single(sender.Sent).Buttons!);
+        Assert.Equal(2, buttons.Count);
+        Assert.All(buttons, button =>
+        {
+            Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(button.CallbackData), 1, 64);
+            Assert.StartsWith(button.CallbackData.Split(':')[1], id);
+        });
     }
 
     [Fact]
@@ -96,6 +260,7 @@ public sealed class TelegramTurnOutputRelayTests
         TelegramTurnOutputRelay relay = CreateRelay(
             queue,
             followRegistry,
+            options: new TelegramOutboundOptions { IncludeProgressMessages = true },
             outputOptions: new TelegramOutputOptions
             {
                 PresentationMode = TelegramOutputPresentationMode.Compact,
@@ -116,7 +281,28 @@ public sealed class TelegramTurnOutputRelayTests
         OutboundTelegramMessage message = Assert.Single(queue.Messages);
         Assert.Equal(CodexOutboundMessageKind.Progress, message.Kind);
         Assert.Equal(OutboundPriority.Low, message.Priority);
-        Assert.Contains("Still working: Running tests.", message.Text);
+        Assert.Contains("Still working" + Environment.NewLine + "Running tests.", message.Text);
+    }
+
+    [Theory]
+    [InlineData(TelegramOutputPresentationMode.Balanced, 2)]
+    [InlineData(TelegramOutputPresentationMode.Compact, 1)]
+    [InlineData(TelegramOutputPresentationMode.FinalOnly, 0)]
+    public async Task TimedUpdatesSurviveDefaultInternalProgressFiltering(TelegramOutputPresentationMode mode, int expected)
+    {
+        FakeOutboundTelegramQueue queue = new();
+        var relay = CreateRelay(queue, FollowThread(), outputOptions: new TelegramOutputOptions { PresentationMode = mode });
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-1", default);
+        var start = DateTimeOffset.UtcNow;
+        var interval = TimeSpan.FromSeconds(30);
+        await relay.PublishTimedPulseAsync("thread-1", "turn-1", start, start + interval, interval, default);
+        await relay.PublishTimedPulseAsync("thread-1", "turn-1", start, start.AddSeconds(31), interval, default);
+        Assert.Equal(expected, queue.Messages.Count);
+        Assert.All(queue.Messages, message => Assert.Equal(CodexOutboundMessageKind.Update, message.Kind));
+        if (expected > 0)
+        {
+            Assert.Contains("Still working", queue.Messages.Last().Text);
+        }
     }
 
     [Fact]
@@ -128,6 +314,7 @@ public sealed class TelegramTurnOutputRelayTests
         TelegramTurnOutputRelay relay = CreateRelay(
             queue,
             followRegistry,
+            options: new TelegramOutboundOptions { IncludeProgressMessages = true },
             outputOptions: new TelegramOutputOptions
             {
                 PresentationMode = TelegramOutputPresentationMode.Balanced,
@@ -150,14 +337,14 @@ public sealed class TelegramTurnOutputRelayTests
 
         OutboundTelegramMessage milestone = Assert.Single(queue.Messages);
         Assert.Equal(CodexOutboundMessageKind.Progress, milestone.Kind);
-        Assert.Contains("Command finished: dotnet test", milestone.Text);
+        Assert.Equal("Command finished", milestone.Text);
 
         await relay.PublishTurnEventAsync(
             CreateEntry(type: "item.tool_output", title: "Tool output", body: "Running tests."),
             CancellationToken.None);
 
         Assert.Equal(2, queue.Messages.Count);
-        Assert.Contains("Still working: Running tests.", queue.Messages[1].Text);
+        Assert.Contains("Still working" + Environment.NewLine + "Running tests.", queue.Messages[1].Text);
         Assert.Equal(OutboundPriority.Low, queue.Messages[1].Priority);
         Assert.Empty(sender.Sent);
         Assert.Empty(sender.Edited);
@@ -213,10 +400,10 @@ public sealed class TelegramTurnOutputRelayTests
         Assert.Single(sender.Edited);
         AssertLiveCardShell(sender.Sent.Single().Text);
         Assert.Contains("Started.", sender.Sent.Single().Text);
-        AssertLiveCardShell(sender.Edited.Single().Text, "final captured");
-        Assert.Contains("Final response captured", sender.Edited.Single().Text);
+        AssertLiveCardShell(sender.Edited.Single().Text, "Reply ready");
+        Assert.Contains("Reply ready", sender.Edited.Single().Text);
         Assert.DoesNotContain("Turn:", sender.Edited.Single().Text, StringComparison.OrdinalIgnoreCase);
-        AssertWrappedSpecialMessage(Assert.Single(queue.Messages).Text, "final", "Finished.");
+        Assert.Equal("Finished.", Assert.Single(queue.Messages).Text);
     }
 
     [Fact]
@@ -273,12 +460,13 @@ public sealed class TelegramTurnOutputRelayTests
         Assert.Empty(queue.Messages);
         SentTelegramMessage card = Assert.Single(sender.Sent);
         AssertLiveCardShell(card.Text);
-        Assert.Contains("Codex is working", card.Text);
+        Assert.StartsWith("Working · ", card.Text);
         Assert.DoesNotContain("Turn:", card.Text, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Updates 1 | Progress 0", card.Text);
-        Assert.Contains("Latest:" + Environment.NewLine + "Tool output dotnet test Tests passed.", card.Text);
-        Assert.Contains(card.Buttons!.SelectMany(row => row).Select(button => button.Text), text => text == "Show Updates");
-        Assert.Contains(card.Buttons!.SelectMany(row => row).Select(button => button.Text), text => text == "Show Full Turn");
+        Assert.DoesNotContain("dotnet test", card.Text);
+        Assert.Contains(Environment.NewLine + Environment.NewLine + "Tests passed.", card.Text);
+        Assert.Collection(Assert.Single(card.Buttons!),
+            button => Assert.Equal(("Updates", "updates:thread-1"), (button.Text, button.CallbackData)),
+            button => Assert.Equal(("Controls", "controls:thread-1"), (button.Text, button.CallbackData)));
         Assert.All(card.Buttons!.SelectMany(row => row), button => Assert.True(button.CallbackData.Length <= 64, button.CallbackData));
     }
 
@@ -311,9 +499,9 @@ public sealed class TelegramTurnOutputRelayTests
 
         string cardText = sender.Edited.Single().Text;
         AssertLiveCardShell(cardText);
-        Assert.Contains("Updates 1 | Progress 1", cardText);
+        Assert.Contains("Thinking", cardText);
         Assert.DoesNotContain("Turn:", cardText, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Latest:" + Environment.NewLine + "Tool output dotnet test Tests passed.", cardText);
+        Assert.Contains(Environment.NewLine + Environment.NewLine + "Tests passed.", cardText);
         Assert.DoesNotContain("item.reasoning", cardText, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("checking", cardText, StringComparison.OrdinalIgnoreCase);
     }
@@ -352,8 +540,8 @@ public sealed class TelegramTurnOutputRelayTests
 
         string cardText = sender.Edited.Single().Text;
         AssertLiveCardShell(cardText);
-        Assert.Contains("Updates 1 | Progress 1", cardText);
-        Assert.Contains("Latest:" + Environment.NewLine + "Tool output Initial update.", cardText);
+        Assert.Contains("Retrying in 5s (1/3).", cardText);
+        Assert.Contains(Environment.NewLine + Environment.NewLine + "Initial update.", cardText);
         Assert.DoesNotContain("Codex completed without visible output", cardText, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("The original message is still pending.", cardText, StringComparison.OrdinalIgnoreCase);
     }
@@ -387,8 +575,8 @@ public sealed class TelegramTurnOutputRelayTests
 
         string cardText = sender.Edited.Single().Text;
         AssertLiveCardShell(cardText);
-        Assert.Contains("Updates 1 | Progress 0", cardText);
-        Assert.Contains("Latest:" + Environment.NewLine + "Tool output Second update.", cardText);
+        Assert.DoesNotContain("Progress", cardText);
+        Assert.Contains(Environment.NewLine + Environment.NewLine + "Second update.", cardText);
         Assert.DoesNotContain("Turn:", cardText, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("First update.", cardText, StringComparison.OrdinalIgnoreCase);
     }
@@ -415,10 +603,10 @@ public sealed class TelegramTurnOutputRelayTests
         OutboundTelegramMessage message = Assert.Single(queue.Messages);
         Assert.Equal(CodexOutboundMessageKind.Completion, message.Kind);
         Assert.Equal(OutboundPriority.High, message.Priority);
-        AssertWrappedSpecialMessage(message.Text, "final", "Here is the answer.");
+        Assert.Equal("Here is the answer.", message.Text);
         Assert.Single(sender.Sent);
-        AssertLiveCardShell(sender.Sent.Single().Text, "final captured");
-        Assert.Contains("Final response captured", sender.Sent.Single().Text);
+        AssertLiveCardShell(sender.Sent.Single().Text, "Reply ready");
+        Assert.Contains("Reply ready", sender.Sent.Single().Text);
     }
 
     [Fact]
@@ -436,6 +624,8 @@ public sealed class TelegramTurnOutputRelayTests
             },
             messageSender: sender);
 
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-1", CancellationToken.None);
+        Assert.False(await relay.RepostLiveCardAsync("thread-1", new TelegramConversationScope(1234, 55), "Queued", CancellationToken.None));
         await relay.PublishTurnEventAsync(
             CreateEntry(type: "item.tool_output", title: "Tool output", body: "Noisy update."),
             CancellationToken.None);
@@ -445,13 +635,41 @@ public sealed class TelegramTurnOutputRelayTests
 
         OutboundTelegramMessage message = Assert.Single(queue.Messages);
         Assert.Equal(CodexOutboundMessageKind.Completion, message.Kind);
-        AssertWrappedSpecialMessage(message.Text, "final", "Final answer.");
-        Assert.Single(sender.Sent);
-        Assert.Single(sender.Edited);
-        AssertLiveCardShell(sender.Sent.Single().Text);
-        Assert.Contains("Noisy update.", sender.Sent.Single().Text);
-        AssertLiveCardShell(sender.Edited.Single().Text, "final captured");
-        Assert.Contains("Final response captured", sender.Edited.Single().Text);
+        Assert.Equal("Final answer.", message.Text);
+        Assert.Empty(sender.Sent);
+        Assert.Empty(sender.Edited);
+    }
+
+    [Fact]
+    public async Task FinalOnlyPreservesApprovalsAndMissingAnswerNoticeWithoutCards()
+    {
+        FakeOutboundTelegramQueue queue = new();
+        TestTelegramBotMessageSender sender = new();
+        var relay = CreateRelay(queue, FollowThread(),
+            outputOptions: new TelegramOutputOptions { PresentationMode = TelegramOutputPresentationMode.FinalOnly },
+            messageSender: sender);
+        await relay.PublishTurnEventAsync(CreateEntry("approval.request", "Approval needed", body: "Allow this action?"), default);
+        await relay.PublishTurnEventAsync(CreateEntry("turn.completed", "Turn completed", body: ""), default);
+        Assert.Contains(queue.Messages, m => m.Text.Contains("Allow this action?", StringComparison.Ordinal));
+        Assert.Contains(queue.Messages, m => m.Text.Contains("Finished without a reply", StringComparison.Ordinal));
+        Assert.Empty(sender.Sent);
+        Assert.Empty(sender.Edited);
+    }
+
+    [Fact]
+    public async Task DeletedLiveCardIsReplacedWithoutDuplicatingTheAnswer()
+    {
+        FakeOutboundTelegramQueue queue = new();
+        TestTelegramBotMessageSender sender = new();
+        var relay = CreateRelay(queue, FollowThread(),
+            outputOptions: new TelegramOutputOptions { PresentationMode = TelegramOutputPresentationMode.LiveCard },
+            messageSender: sender);
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-1", default);
+        sender.EditFailures.Enqueue(new InvalidOperationException("message to edit not found"));
+        await relay.PublishTurnEventAsync(CreateEntry("turn.finalResponse", "Final response", body: "Answer."), default);
+        Assert.Equal(2, sender.Sent.Count);
+        AssertLiveCardShell(sender.Sent.Last().Text, "Reply ready");
+        Assert.Equal("Answer.", Assert.Single(queue.Messages).Text);
     }
 
     [Fact]
@@ -507,7 +725,7 @@ public sealed class TelegramTurnOutputRelayTests
         Assert.Empty(sender.Edited);
 
         string cardText = sender.Sent.Single().Text;
-        Assert.Contains("Codex interrupted", cardText);
+        AssertLiveCardShell(cardText, "Stopped");
         Assert.DoesNotContain("Codex failed", cardText);
         Assert.DoesNotContain("Latest:", cardText, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Codex turn was interrupted.", cardText, StringComparison.OrdinalIgnoreCase);
@@ -551,13 +769,179 @@ public sealed class TelegramTurnOutputRelayTests
                 severity: "warning"),
             CancellationToken.None);
 
-        AssertWrappedSpecialMessage(Assert.Single(queue.Messages).Text, "final", "Final answer before interruption.");
+        Assert.Equal("Final answer before interruption.", Assert.Single(queue.Messages).Text);
         Assert.Single(sender.Sent);
         EditedTelegramMessage edit = Assert.Single(sender.Edited);
-        AssertLiveCardShell(edit.Text, "interrupted sending");
-        Assert.Contains("Codex interrupted; sending captured output", edit.Text);
+        AssertLiveCardShell(edit.Text, "Stopped");
+        Assert.Contains("Messages may still be arriving.", edit.Text);
         Assert.DoesNotContain("Codex failed", edit.Text);
         Assert.DoesNotContain("Latest: Codex turn was interrupted.", edit.Text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SwitchingToFinalOnlyFinishesTheExistingCardWithoutRepostingIt(bool missing)
+    {
+        var sender = new TestTelegramBotMessageSender();
+        var mode = new TestTelegramOutputModeState(TelegramOutputPresentationMode.LiveCard);
+        var queue = new FakeOutboundTelegramQueue();
+        var relay = CreateRelay(queue, FollowThread(), outputModeState: mode, messageSender: sender);
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-1", default);
+        mode.SetRuntimeMode(TelegramOutputPresentationMode.FinalOnly);
+        await relay.PublishTurnEventAsync(CreateEntry(body: "Hidden update"), default);
+        Assert.Empty(sender.Edited);
+        if (missing)
+        {
+            sender.EditFailures.Enqueue(new InvalidOperationException("Can't edit this message."));
+        }
+        await relay.PublishTurnEventAsync(CreateEntry(type: "turn.completed", body: "Answer"), default);
+        Assert.Equal("Answer", Assert.Single(queue.Messages).Text);
+        Assert.Single(sender.Sent);
+        var edit = Assert.Single(sender.Edited);
+        Assert.Equal(1, edit.MessageId);
+        AssertLiveCardShell(edit.Text, "Done");
+
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-2", default);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "turn.completed", turnId: "turn-2", body: "Second"), default);
+        Assert.Single(sender.Sent);
+        Assert.Single(sender.Edited);
+        mode.SetRuntimeMode(TelegramOutputPresentationMode.LiveCard);
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-3", default);
+        Assert.Equal(2, sender.Sent.Count);
+        AssertLiveCardShell(sender.Sent.Last().Text);
+        Assert.Single(sender.Edited);
+    }
+
+    [Fact]
+    public async Task CoveredCardMovesOnceThenOnlyTheNewestCardReceivesUpdates()
+    {
+        using var temp = TemporaryDirectory.Create();
+        var store = CreateStateStore(temp.Path);
+        var scope = new TelegramConversationScope(1234, 55);
+        await store.SetActiveSessionIdAsync(scope, "thread-1", default);
+        var context = new TelegramMessageContextStore();
+        var sender = new TestTelegramBotMessageSender();
+        var queue = new FakeOutboundTelegramQueue();
+        var relay = CreateRelay(queue, FollowThread(), outputOptions: new() { PresentationMode = TelegramOutputPresentationMode.LiveCard },
+            messageSender: sender, stateStore: store, context: context);
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-1", default);
+        var start = DateTimeOffset.UtcNow;
+        Task Check(int seconds) => relay.CheckCardPositionAsync("thread-1", "turn-1", start.AddSeconds(seconds), default);
+        await context.RecordAsync(new(scope, 12, TelegramMessageAuthor.Bot, "Menu", start), default);
+        await Check(20);
+        Assert.Single(sender.Sent);
+        await context.RecordAsync(new(scope, 13, TelegramMessageAuthor.Bot, "Queue", start), default);
+        await Check(2);
+        Assert.Single(sender.Sent);
+        await Task.WhenAll(Check(20), Check(20));
+        Assert.Equal(2, sender.Sent.Count);
+        var old = Assert.Single(sender.Edited);
+        Assert.Equal(1, old.MessageId);
+        Assert.Equal("Progress continues below.", old.Text);
+        Assert.Empty(old.Buttons!);
+        await Check(55);
+        Assert.Equal(2, sender.Sent.Count);
+        await relay.RepostLiveCardAsync("thread-1", scope, "Queued operator input.", default);
+        Assert.Equal(2, sender.Edited.Last().MessageId);
+        Assert.Contains("Next message queued", sender.Edited.Last().Text);
+        await relay.PublishTurnEventAsync(CreateEntry(type: "turn.finalResponse", body: "Complete."), default);
+        await Check(121);
+        Assert.False(await relay.RestoreLiveCardAsync("thread-1", "turn-1", scope, default));
+        Assert.Equal(2, sender.Sent.Count);
+        Assert.Equal("Complete.", Assert.Single(queue.Messages).Text);
+    }
+
+    [Theory]
+    [InlineData("question")]
+    [InlineData("different session")]
+    [InlineData("disabled")]
+    [InlineData("group")]
+    [InlineData("delivery delayed")]
+    [InlineData("global backoff")]
+    [InlineData("terminal")]
+    [InlineData("quiet")]
+    public async Task CoveredCardWaitsWhenItShouldNotMove(string reason)
+    {
+        using var temp = TemporaryDirectory.Create();
+        var store = CreateStateStore(temp.Path);
+        var scope = new TelegramConversationScope(reason == "group" ? -1234 : 1234, 55);
+        var registry = new TelegramThreadFollowRegistry();
+        registry.FollowThread(scope, "thread-1");
+        await store.SetActiveSessionIdAsync(scope, reason == "different session" ? "other" : "thread-1", default);
+        var context = new TelegramMessageContextStore();
+        var sender = new TestTelegramBotMessageSender();
+        var queue = new FakeOutboundTelegramQueue();
+        var mode = new TestTelegramOutputModeState(TelegramOutputPresentationMode.LiveCard);
+        var relay = CreateRelay(queue, registry, outputOptions: new() { KeepLiveCardRecent = reason != "disabled" },
+            outputModeState: mode, messageSender: sender, stateStore: store, context: context);
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-1", default);
+        var now = DateTimeOffset.UtcNow.AddMinutes(1);
+        await context.RecordAsync(new(scope, 20, TelegramMessageAuthor.Bot, new string('a', 500), now), default);
+        switch (reason)
+        {
+            case "question":
+                await relay.PublishTurnEventAsync(CreateEntry(type: "plan.question", title: "Waiting for input"), default);
+                break;
+            case "terminal":
+                await relay.PublishTurnEventAsync(CreateEntry(type: "turn.completed", body: "Answer"), default);
+                break;
+            case "quiet":
+                mode.SetRuntimeMode(TelegramOutputPresentationMode.FinalOnly);
+                break;
+            case "global backoff":
+                queue.Status = new(0, 0, 0, 0, null, null, now.AddMinutes(1), []);
+                break;
+            case "delivery delayed":
+                queue.Status = new(0, 0, 0, 0, null, null, null, [new(1234, 55, "thread-1", 0, 0, 0, null, null, now.AddMinutes(1), null)]);
+                break;
+        }
+        await relay.CheckCardPositionAsync("thread-1", "turn-1", now, default);
+        Assert.Single(sender.Sent);
+        Assert.DoesNotContain(sender.Edited, edit => edit.Text == "Progress continues below.");
+    }
+
+    [Fact]
+    public async Task FailedMoveKeepsTheOriginalCardAndThrottlesRetries()
+    {
+        using var temp = TemporaryDirectory.Create();
+        var store = CreateStateStore(temp.Path);
+        var scope = new TelegramConversationScope(1234, 55);
+        await store.SetActiveSessionIdAsync(scope, "thread-1", default);
+        var context = new TelegramMessageContextStore();
+        var sender = new TestTelegramBotMessageSender();
+        var relay = CreateRelay(new FakeOutboundTelegramQueue(), FollowThread(), outputOptions: new() { PresentationMode = TelegramOutputPresentationMode.LiveCard },
+            messageSender: sender, stateStore: store, context: context);
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-1", default);
+        var now = DateTimeOffset.UtcNow.AddSeconds(20);
+        await context.RecordAsync(new(scope, 9, TelegramMessageAuthor.Bot, new string('x', 500), now), default);
+        sender.FailNextSend = true;
+        await relay.CheckCardPositionAsync("thread-1", "turn-1", now, default);
+        Assert.False(sender.FailNextSend);
+        await relay.CheckCardPositionAsync("thread-1", "turn-1", now.AddSeconds(10), default);
+        await relay.RepostLiveCardAsync("thread-1", scope, "Queued operator input.", default);
+        Assert.Single(sender.Sent);
+        Assert.Equal(1, Assert.Single(sender.Edited).MessageId);
+        await relay.CheckCardPositionAsync("thread-1", "turn-1", now.AddSeconds(61), default);
+        Assert.Equal(2, sender.Sent.Count);
+    }
+
+    [Fact]
+    public async Task RestoreReplacesOnlyTheSelectedLiveCardAndRedirectsSubsequentEdits()
+    {
+        var sender = new TestTelegramBotMessageSender();
+        var relay = CreateRelay(new FakeOutboundTelegramQueue(), FollowThread(),
+            outputOptions: new TelegramOutputOptions { PresentationMode = TelegramOutputPresentationMode.LiveCard },
+            messageSender: sender);
+        var scope = new TelegramConversationScope(1234, 55);
+        await relay.PublishTurnAcceptedAsync("thread-1", "turn-1", default);
+        Assert.False(await relay.RestoreLiveCardAsync("thread-1", "turn-2", scope, default));
+        Assert.False(await relay.RestoreLiveCardAsync("thread-1", "turn-1", new(1234, 56), default));
+        Assert.True(await relay.RestoreLiveCardAsync("thread-1", "turn-1", scope, default));
+        Assert.Equal(2, sender.Sent.Count);
+        Assert.True(await relay.RepostLiveCardAsync("thread-1", scope, "Follow-up", default));
+        Assert.Equal("Progress continues below.", sender.Edited[0].Text);
+        Assert.Equal(2, sender.Edited.Last().MessageId);
     }
 
     [Fact]
@@ -587,7 +971,7 @@ public sealed class TelegramTurnOutputRelayTests
         Assert.Single(sender.Sent);
         Assert.Single(sender.Edited);
         AssertLiveCardShell(sender.Edited.Single().Text);
-        Assert.Contains("Updates 0 | Progress 2", sender.Edited.Single().Text);
+        Assert.Contains("Next message queued", sender.Edited.Single().Text);
         Assert.DoesNotContain("Queued operator input.", sender.Edited.Single().Text);
     }
 
@@ -668,8 +1052,8 @@ public sealed class TelegramTurnOutputRelayTests
         Assert.Empty(queue.Messages);
         SentTelegramMessage card = Assert.Single(sender.Sent);
         AssertLiveCardShell(card.Text);
-        Assert.Contains("Codex is working", card.Text);
-        Assert.Contains("Updates 0 | Progress 1", card.Text);
+        Assert.StartsWith("Working · ", card.Text);
+        Assert.DoesNotContain("Progress", card.Text);
         Assert.DoesNotContain("Queued operator input.", card.Text);
         Assert.Empty(sender.Edited);
     }
@@ -699,11 +1083,11 @@ public sealed class TelegramTurnOutputRelayTests
         Assert.Single(sender.Sent);
         Assert.Single(sender.Edited);
         Assert.Contains("Initial update.", sender.Sent.Single().Text);
-        AssertLiveCardShell(sender.Edited.Single().Text, "final captured");
-        Assert.Contains("Final response captured", sender.Edited.Single().Text);
+        AssertLiveCardShell(sender.Edited.Single().Text, "Reply ready");
+        Assert.Contains("Reply ready", sender.Edited.Single().Text);
         OutboundTelegramMessage message = Assert.Single(queue.Messages);
         Assert.Equal(CodexOutboundMessageKind.Completion, message.Kind);
-        AssertWrappedSpecialMessage(message.Text, "final", "Final answer after replacement.");
+        Assert.Equal("Final answer after replacement.", message.Text);
     }
 
     [Fact]
@@ -756,7 +1140,7 @@ public sealed class TelegramTurnOutputRelayTests
         OutboundTelegramMessage message = Assert.Single(queue.Messages);
         Assert.Equal(CodexOutboundMessageKind.Update, message.Kind);
         Assert.Equal(OutboundPriority.High, message.Priority);
-        Assert.Equal("Codex artifact: browser-shot.png", message.Text);
+        Assert.Equal("browser-shot.png", message.Text);
         Assert.NotNull(message.File);
         Assert.Equal(TelegramOutboundFileKind.Photo, message.File.Kind);
         Assert.Equal(filePath, message.File.Path);
@@ -897,7 +1281,7 @@ public sealed class TelegramTurnOutputRelayTests
     }
 
     [Theory]
-    [InlineData("turn.started", null, null, null, null, "Turn started.")]
+    [InlineData("turn.started", null, null, null, null, "Working on it.")]
     [InlineData("item.command", "dotnet build", "status", "running", null, "Running command: dotnet build")]
     [InlineData("item.command", "dotnet test", "status", "failed", null, "Command failed: dotnet test")]
     [InlineData("item.command", "dotnet pack", "exitCode", "2", null, "Command failed (2): dotnet pack")]
@@ -1030,7 +1414,7 @@ public sealed class TelegramTurnOutputRelayTests
         OutboundTelegramMessage message = Assert.Single(queue.Messages);
         Assert.Equal(CodexOutboundMessageKind.Error, message.Kind);
         Assert.Equal(OutboundPriority.Critical, message.Priority);
-        Assert.Equal("Internal error" + Environment.NewLine + "tool crashed", message.Text);
+        Assert.Equal("Codex error" + Environment.NewLine + "Internal error" + Environment.NewLine + "tool crashed", message.Text);
     }
 
     [Fact]
@@ -1141,18 +1525,9 @@ public sealed class TelegramTurnOutputRelayTests
             CreateEntry(type: "turn.completed", title: "Turn completed", body: "all done.", severity: "success"),
             CancellationToken.None);
 
-        Assert.Collection(
-            queue.Messages,
-            message =>
-            {
-                Assert.Equal("all done.", message.Text);
-                Assert.Equal(CodexOutboundMessageKind.Update, message.Kind);
-            },
-            message =>
-            {
-                Assert.Equal("~~ fin ~~", message.Text);
-                Assert.Equal(CodexOutboundMessageKind.Completion, message.Kind);
-            });
+        var delivered = Assert.Single(queue.Messages);
+        Assert.Equal("all done.", delivered.Text);
+        Assert.Equal(CodexOutboundMessageKind.Update, delivered.Kind);
     }
 
     [Fact]
@@ -1173,18 +1548,9 @@ public sealed class TelegramTurnOutputRelayTests
             CreateEntry(type: "turn.completed", title: "Turn completed", body: "all done.\n\n~~ fin ~~", severity: "success"),
             CancellationToken.None);
 
-        Assert.Collection(
-            queue.Messages,
-            message =>
-            {
-                Assert.Equal("all done.", message.Text);
-                Assert.Equal(CodexOutboundMessageKind.Update, message.Kind);
-            },
-            message =>
-            {
-                Assert.Equal("~~ fin ~~", message.Text);
-                Assert.Equal(CodexOutboundMessageKind.Completion, message.Kind);
-            });
+        var delivered = Assert.Single(queue.Messages);
+        Assert.Equal("all done.", delivered.Text);
+        Assert.Equal(CodexOutboundMessageKind.Update, delivered.Kind);
     }
 
     [Fact]
@@ -1235,10 +1601,7 @@ public sealed class TelegramTurnOutputRelayTests
             CreateEntry(type: "turn.completed", title: "Turn completed", body: null, severity: "success"),
             CancellationToken.None);
 
-        Assert.Collection(
-            queue.Messages,
-            message => Assert.Equal("short final", message.Text),
-            message => Assert.Equal("~~ fin ~~", message.Text));
+        Assert.Equal("short final", Assert.Single(queue.Messages).Text);
     }
 
     [Fact]
@@ -1284,14 +1647,11 @@ public sealed class TelegramTurnOutputRelayTests
             CreateEntry(type: "turn.completed", title: "Turn completed", body: "Finished already" + Environment.NewLine + Environment.NewLine + "~~ fin ~~", severity: "success"),
             CancellationToken.None);
 
-        Assert.Collection(
-            queue.Messages,
-            message => Assert.Equal("Finished already", message.Text),
-            message => Assert.Equal("~~ fin ~~", message.Text));
+        Assert.Equal("Finished already", Assert.Single(queue.Messages).Text);
     }
 
     [Fact]
-    public async Task PublishTurnEventAsync_PublishesFinishedMarkerForMarkerOnlyFinalResponse()
+    public async Task PublishTurnEventAsync_ExplainsMissingReplyForMarkerOnlyFinalResponse()
     {
         FakeOutboundTelegramQueue queue = new();
         TelegramThreadFollowRegistry followRegistry = FollowThread();
@@ -1301,11 +1661,11 @@ public sealed class TelegramTurnOutputRelayTests
             CreateEntry(type: "turn.completed", title: "Turn completed", body: "~~ fin ~~", severity: "success"),
             CancellationToken.None);
 
-        Assert.Equal("~~ fin ~~", Assert.Single(queue.Messages).Text);
+        Assert.Equal("Finished without a reply. Check /tail for details.", Assert.Single(queue.Messages).Text);
     }
 
     [Fact]
-    public async Task PublishTurnEventAsync_PublishesFinishedMarkerWhenCompletionHasNoBody()
+    public async Task PublishTurnEventAsync_ExplainsMissingReplyWhenCompletionHasNoBody()
     {
         FakeOutboundTelegramQueue queue = new();
         TelegramThreadFollowRegistry followRegistry = FollowThread();
@@ -1315,7 +1675,7 @@ public sealed class TelegramTurnOutputRelayTests
             CreateEntry(type: "turn.completed", title: "Turn completed", body: null, severity: "success"),
             CancellationToken.None);
 
-        Assert.Equal("~~ fin ~~", Assert.Single(queue.Messages).Text);
+        Assert.Equal("Finished without a reply. Check /tail for details.", Assert.Single(queue.Messages).Text);
     }
 
     [Fact]
@@ -1337,7 +1697,7 @@ public sealed class TelegramTurnOutputRelayTests
             CancellationToken.None);
 
         Assert.Contains(queue.Messages, message => message.Text.Contains("hello world.", StringComparison.Ordinal));
-        Assert.Contains(queue.Messages, message => string.Equals(message.Text, "~~ fin ~~", StringComparison.Ordinal));
+        Assert.Single(queue.Messages);
         Assert.DoesNotContain(queue.Messages, message => string.Equals(message.Text, "Turn completed", StringComparison.Ordinal));
     }
 
@@ -1513,7 +1873,8 @@ public sealed class TelegramTurnOutputRelayTests
         TestTelegramBotMessageSender? messageSender = null,
         ICodexSessionEventLog? eventLog = null,
         ITelegramDebugTraceStore? traceStore = null,
-        ITelegramBotStateStore? stateStore = null)
+        ITelegramBotStateStore? stateStore = null,
+        ITelegramMessageContextStore? context = null)
         => new(
             queue,
             followRegistry,
@@ -1528,7 +1889,8 @@ public sealed class TelegramTurnOutputRelayTests
             NullLogger<TelegramTurnOutputRelay>.Instance,
             eventLog,
             traceStore,
-            stateStore);
+            stateStore,
+            messageContext: context);
 
     private static TelegramDebugTraceStore CreateTraceStore(string dataRoot)
         => new(
@@ -1557,22 +1919,19 @@ public sealed class TelegramTurnOutputRelayTests
         return followRegistry;
     }
 
-    private static void AssertLiveCardShell(string text, string status = "working")
+    private static void AssertLiveCardShell(string text, string status = "Working")
     {
-        Assert.StartsWith($"--- live card: {status} ---", text, StringComparison.Ordinal);
-        Assert.EndsWith("--- end live card ---", text, StringComparison.Ordinal);
+        Assert.StartsWith($"{status} · ", text, StringComparison.Ordinal);
+        Assert.True(TelegramReplyContextTextClassifier.ShouldSuppressBotReplyContext(text));
+        Assert.DoesNotContain("---", text, StringComparison.Ordinal);
         Assert.DoesNotContain("Session:", text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Progress", text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Mode:", text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Activity:", text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Artifacts:", text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Final response:", text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Telegram delivery:", text, StringComparison.OrdinalIgnoreCase);
     }
-
-    private static void AssertWrappedSpecialMessage(string text, string boundary, string body)
-        => Assert.Equal(
-            $"--- {boundary} ---{Environment.NewLine}{body}{Environment.NewLine}--- end {boundary} ---",
-            text);
 
     private static CodexTimelineEntryVm CreateEntry(
         string type = "item.message",
@@ -1642,6 +2001,8 @@ public sealed class TelegramTurnOutputRelayTests
 
         public Queue<Exception> EditFailures { get; } = [];
 
+        public bool FailNextSend { get; set; }
+
         public Task SendTextMessageAsync(
             TelegramConversationScope conversation,
             string text,
@@ -1660,6 +2021,11 @@ public sealed class TelegramTurnOutputRelayTests
             CancellationToken cancellationToken,
             TelegramDebugMessageContext? debugContext = null)
         {
+            if (FailNextSend)
+            {
+                FailNextSend = false;
+                return Task.FromResult<int?>(null);
+            }
             Sent.Add(new SentTelegramMessage(conversation, text, buttons));
             return Task.FromResult<int?>(Sent.Count);
         }

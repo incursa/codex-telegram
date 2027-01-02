@@ -2,7 +2,9 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using Incursa.Codex.Telegram.Telegram;
 using Telegram.Bot;
+using Telegram.Bot.Requests;
 using Telegram.Bot.Types;
+using static Incursa.Codex.Telegram.Configuration.TelegramSetupOperationStatus;
 using Telegram.Bot.Types.Enums;
 
 namespace Incursa.Codex.Telegram.Configuration;
@@ -38,17 +40,19 @@ internal interface ITelegramSetupClient
 /// </summary>
 internal interface ITelegramProfileSetupClient
 {
-    Task SetMyCommandsAsync(string token, IEnumerable<BotCommand> commands, string? languageCode, CancellationToken cancellationToken);
+    Task<TelegramSetupOperationStatus> SetMyCommandsAsync(string token, IEnumerable<BotCommand> commands, string? languageCode, CancellationToken cancellationToken);
 
-    Task SetChatMenuButtonAsync(string token, long? chatId, MenuButton menuButton, CancellationToken cancellationToken);
+    Task<TelegramSetupOperationStatus> SetChatMenuButtonAsync(string token, long? chatId, MenuButton menuButton, CancellationToken cancellationToken);
 
-    Task SetMyNameAsync(string token, string name, string? languageCode, CancellationToken cancellationToken);
+    Task<TelegramSetupOperationStatus> SetMyNameAsync(string token, string name, string? languageCode, CancellationToken cancellationToken);
 
-    Task SetMyDescriptionAsync(string token, string description, string? languageCode, CancellationToken cancellationToken);
+    Task<TelegramSetupOperationStatus> SetMyDescriptionAsync(string token, string description, bool fillOnly, string? languageCode, CancellationToken cancellationToken);
 
-    Task SetMyShortDescriptionAsync(string token, string shortDescription, string? languageCode, CancellationToken cancellationToken);
+    Task<TelegramSetupOperationStatus> SetMyShortDescriptionAsync(string token, string shortDescription, bool fillOnly, string? languageCode, CancellationToken cancellationToken);
 
-    Task SetMyProfilePhotoAsync(string token, string profilePhotoPath, CancellationToken cancellationToken);
+    Task<TelegramSetupOperationStatus> SetMyProfilePhotoAsync(string token, string? profilePhotoPath, bool fillOnly, CancellationToken cancellationToken);
+
+    Task<TelegramSetupOperationStatus> SetPrivateChatDefaultsAsync(string token, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -84,11 +88,11 @@ internal sealed record TelegramSetupUser(
 /// </summary>
 internal sealed class TelegramSetupClient : ITelegramSetupClient, ITelegramProfileSetupClient
 {
-    private static readonly UpdateType[] SetupUpdates = [UpdateType.Message];
     private static readonly ConcurrentDictionary<string, ChallengeLease> ActiveChallenges = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object ChallengeGate = new();
     private static readonly TimeSpan DefaultChallengeLifetime = TimeSpan.FromMinutes(2);
     private readonly Func<string, ITelegramBotClient> _clientFactory;
+    private (string Token, ITelegramBotClient Client)? _current;
 
     internal TelegramSetupClient()
         : this(static token => new TelegramBotClient(token))
@@ -164,7 +168,9 @@ internal sealed class TelegramSetupClient : ITelegramSetupClient, ITelegramProfi
                         offset: offset,
                         limit: 20,
                         timeout: 5,
-                        allowedUpdates: SetupUpdates,
+                        // Telegram keeps this filter between polls. Buffer every event the
+                        // hosted receiver supports, including callbacks that arrive in setup.
+                        allowedUpdates: TelegramCodexBotHostedService.AllowedUpdates,
                         cancellationToken: timeoutSource.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -177,7 +183,8 @@ internal sealed class TelegramSetupClient : ITelegramSetupClient, ITelegramProfi
                     offset = update.Id + 1;
                     Message? message = update.Message;
                     User? sender = message?.From;
-                    if (message is null || sender is null || message.Chat.Type is not ChatType.Private || !TextContainsSetupChallenge(message.Text, normalizedChallenge))
+                    if (message is null || sender is null || sender.IsBot || message.Chat.Type is not ChatType.Private
+                        || message.Chat.Id != sender.Id || !TextContainsSetupChallenge(message.Text, normalizedChallenge))
                     {
                         TelegramSetupUpdateBuffer.Enqueue(token, update);
                         continue;
@@ -251,9 +258,22 @@ internal sealed class TelegramSetupClient : ITelegramSetupClient, ITelegramProfi
     private sealed record ChallengeLease(DateTimeOffset ExpiresAtUtc, bool Claimed);
 
     internal static bool TextContainsSetupChallenge(string? messageText, string expectedChallenge)
-        => !string.IsNullOrWhiteSpace(expectedChallenge)
-            && !string.IsNullOrWhiteSpace(messageText)
-            && messageText.Contains(expectedChallenge.Trim(), StringComparison.OrdinalIgnoreCase);
+    {
+        if (string.IsNullOrWhiteSpace(expectedChallenge) || string.IsNullOrWhiteSpace(messageText))
+        {
+            return false;
+        }
+
+        // Accept only the setup forms the normal receiver will suppress on redelivery.
+        string text = messageText.Trim();
+        const string prefix = "setup code";
+        if (text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && text.Length > prefix.Length && char.IsWhiteSpace(text[prefix.Length]))
+        {
+            text = text[prefix.Length..].TrimStart();
+        }
+
+        return text.Equals(expectedChallenge.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
 
     private ITelegramBotClient CreateClient(string token)
     {
@@ -262,59 +282,181 @@ internal sealed class TelegramSetupClient : ITelegramSetupClient, ITelegramProfi
             throw new ArgumentException(error, nameof(token));
         }
 
-        return _clientFactory(normalizedToken);
+        if (_current is { } existing && existing.Token == normalizedToken)
+        {
+            return existing.Client;
+        }
+
+        ITelegramBotClient client = _clientFactory(normalizedToken);
+        _current = (normalizedToken, client);
+        return client;
     }
 
-    async Task ITelegramProfileSetupClient.SetMyCommandsAsync(
+    async Task<TelegramSetupOperationStatus> ITelegramProfileSetupClient.SetMyCommandsAsync(
         string token,
         IEnumerable<BotCommand> commands,
         string? languageCode,
         CancellationToken cancellationToken)
-        => await CreateClient(token).SetMyCommands(
-            commands,
-            BotCommandScope.Default(),
-            languageCode ?? string.Empty,
-            cancellationToken).ConfigureAwait(false);
+    {
+        ITelegramBotClient client = CreateClient(token);
+        BotCommandScope scope = BotCommandScope.Default();
+        string language = languageCode ?? string.Empty;
+        BotCommand[] current = await client.GetMyCommands(scope, language, cancellationToken).ConfigureAwait(false);
+        BotCommand[] requested = commands.ToArray();
+        if (current.Select(c => (c.Command, c.Description)).SequenceEqual(requested.Select(c => (c.Command, c.Description))))
+        {
+            return Unchanged;
+        }
 
-    async Task ITelegramProfileSetupClient.SetChatMenuButtonAsync(
+        await client.SetMyCommands(requested, scope, language, cancellationToken).ConfigureAwait(false);
+        return Succeeded;
+    }
+
+    async Task<TelegramSetupOperationStatus> ITelegramProfileSetupClient.SetChatMenuButtonAsync(
         string token,
         long? chatId,
         MenuButton menuButton,
         CancellationToken cancellationToken)
-        => await CreateClient(token).SetChatMenuButton(chatId, menuButton, cancellationToken).ConfigureAwait(false);
+    {
+        ITelegramBotClient client = CreateClient(token);
+        MenuButton current = await client.GetChatMenuButton(chatId, cancellationToken).ConfigureAwait(false);
+        if (current is MenuButtonWebApp)
+        {
+            return Preserved;
+        }
 
-    async Task ITelegramProfileSetupClient.SetMyNameAsync(
+        if (current is MenuButtonCommands && menuButton is MenuButtonCommands)
+        {
+            return Unchanged;
+        }
+
+        await client.SetChatMenuButton(chatId, menuButton, cancellationToken).ConfigureAwait(false);
+        return Succeeded;
+    }
+
+    async Task<TelegramSetupOperationStatus> ITelegramProfileSetupClient.SetMyNameAsync(
         string token,
         string name,
         string? languageCode,
         CancellationToken cancellationToken)
-        => await CreateClient(token).SetMyName(name, languageCode ?? string.Empty, cancellationToken).ConfigureAwait(false);
+    {
+        ITelegramBotClient client = CreateClient(token);
+        string language = languageCode ?? string.Empty;
+        BotName current = await client.GetMyName(language, cancellationToken).ConfigureAwait(false);
+        if (current.Name == name)
+        {
+            return Unchanged;
+        }
 
-    async Task ITelegramProfileSetupClient.SetMyDescriptionAsync(
+        await client.SetMyName(name, language, cancellationToken).ConfigureAwait(false);
+        return Succeeded;
+    }
+
+    async Task<TelegramSetupOperationStatus> ITelegramProfileSetupClient.SetMyDescriptionAsync(
         string token,
         string description,
+        bool fillOnly,
         string? languageCode,
-        CancellationToken cancellationToken)
-        => await CreateClient(token).SetMyDescription(description, languageCode ?? string.Empty, cancellationToken).ConfigureAwait(false);
-
-    async Task ITelegramProfileSetupClient.SetMyShortDescriptionAsync(
-        string token,
-        string shortDescription,
-        string? languageCode,
-        CancellationToken cancellationToken)
-        => await CreateClient(token).SetMyShortDescription(shortDescription, languageCode ?? string.Empty, cancellationToken).ConfigureAwait(false);
-
-    async Task ITelegramProfileSetupClient.SetMyProfilePhotoAsync(
-        string token,
-        string profilePhotoPath,
         CancellationToken cancellationToken)
     {
-        await using FileStream stream = File.OpenRead(profilePhotoPath);
-        InputProfilePhotoStatic photo = new()
+        ITelegramBotClient client = CreateClient(token);
+        string language = languageCode ?? string.Empty;
+        BotDescription current = await client.GetMyDescription(language, cancellationToken).ConfigureAwait(false);
+        if (current.Description == description)
         {
-            Photo = InputFile.FromStream(stream, Path.GetFileName(profilePhotoPath)),
-        };
-        await CreateClient(token).SetMyProfilePhoto(photo, cancellationToken).ConfigureAwait(false);
+            return Unchanged;
+        }
+
+        if (fillOnly && !string.IsNullOrEmpty(current.Description))
+        {
+            return Preserved;
+        }
+
+        await client.SetMyDescription(description, language, cancellationToken).ConfigureAwait(false);
+        return Succeeded;
+    }
+
+    async Task<TelegramSetupOperationStatus> ITelegramProfileSetupClient.SetMyShortDescriptionAsync(
+        string token,
+        string shortDescription,
+        bool fillOnly,
+        string? languageCode,
+        CancellationToken cancellationToken)
+    {
+        ITelegramBotClient client = CreateClient(token);
+        string language = languageCode ?? string.Empty;
+        BotShortDescription current = await client.GetMyShortDescription(language, cancellationToken).ConfigureAwait(false);
+        if (current.ShortDescription == shortDescription)
+        {
+            return Unchanged;
+        }
+
+        if (fillOnly && !string.IsNullOrEmpty(current.ShortDescription))
+        {
+            return Preserved;
+        }
+
+        await client.SetMyShortDescription(shortDescription, language, cancellationToken).ConfigureAwait(false);
+        return Succeeded;
+    }
+
+    async Task<TelegramSetupOperationStatus> ITelegramProfileSetupClient.SetMyProfilePhotoAsync(
+        string token,
+        string? profilePhotoPath,
+        bool fillOnly,
+        CancellationToken cancellationToken)
+    {
+        ITelegramBotClient client = CreateClient(token);
+        if (fillOnly)
+        {
+            User bot = await client.GetMe(cancellationToken).ConfigureAwait(false);
+            UserProfilePhotos photos = await client.GetUserProfilePhotos(bot.Id, limit: 1, cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (photos.TotalCount > 0)
+            {
+                return Preserved;
+            }
+        }
+
+        await using Stream stream = profilePhotoPath is null
+            ? typeof(TelegramSetupClient).Assembly.GetManifestResourceStream("TelegramProfile.jpg")
+                ?? throw new FileNotFoundException()
+            : File.OpenRead(profilePhotoPath);
+        if (stream.ReadByte() != 0xff || stream.ReadByte() != 0xd8 || stream.ReadByte() != 0xff)
+        {
+            throw new InvalidDataException();
+        }
+
+        stream.Position = 0;
+        InputProfilePhotoStatic photo = new() { Photo = InputFile.FromStream(stream, "avatar.jpg") };
+        await client.SetMyProfilePhoto(photo, cancellationToken).ConfigureAwait(false);
+        return Succeeded;
+    }
+
+    async Task<TelegramSetupOperationStatus> ITelegramProfileSetupClient.SetPrivateChatDefaultsAsync(
+        string token,
+        CancellationToken cancellationToken)
+    {
+        ITelegramBotClient client = CreateClient(token);
+        User bot = await client.GetMe(cancellationToken).ConfigureAwait(false);
+        if (bot.CanJoinGroups == false && bot.CanReadAllGroupMessages == false)
+        {
+            return Unchanged;
+        }
+
+        if (!await client.SendRequest(new PrivateChatSettingsRequest(), cancellationToken).ConfigureAwait(false))
+        {
+            throw new InvalidOperationException();
+        }
+
+        return Succeeded;
+    }
+
+    // Bot API 10.5. The pinned client has no typed setMySettings request.
+    // Omitted settings retain their values. Both false values must be serialized.
+    private sealed class PrivateChatSettingsRequest() : RequestBase<bool>("setMySettings")
+    {
+        public override HttpContent ToHttpContent()
+            => new StringContent("""{"can_join_groups":false,"can_read_all_group_messages":false}""", System.Text.Encoding.UTF8, "application/json");
     }
 
     private static async Task TryAcknowledgeCaptureAsync(
@@ -326,7 +468,7 @@ internal sealed class TelegramSetupClient : ITelegramSetupClient, ITelegramProfi
         {
             await client.SendMessage(
                 setupUser.ChatId,
-                "Codex Telegram setup captured your user ID because your message matched the terminal challenge. Return to the terminal to finish setup.",
+                "Code matched. Confirm your account on the host, then start the bot and send /home.",
                 cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)

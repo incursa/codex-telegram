@@ -25,11 +25,14 @@ internal static class CodexModelDiscovery
         LocalSettingsSnapshot snapshot,
         CancellationToken cancellationToken = default)
     {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
         string? executablePath = ResolveCodexExecutablePath(snapshot);
         CodexClientOptions options = new()
         {
             BackendSelection = CodexBackendSelection.AppServer,
             CodexPathOverride = executablePath,
+            Environment = RuntimeProbe.ChildEnvironment(null),
             ClientName = ClientName,
             ClientTitle = ClientTitle,
             ClientVersion = typeof(CodexModelDiscovery).Assembly.GetName().Version?.ToString() ?? "1.0.15",
@@ -38,14 +41,14 @@ internal static class CodexModelDiscovery
         try
         {
             await using CodexClient client = new(options);
-            if (!await client.IsCodexAvailableAsync(cancellationToken).ConfigureAwait(false))
+            if (!await client.IsCodexAvailableAsync(deadline.Token).ConfigureAwait(false))
             {
                 return CreateFallbackCatalog($"Live model discovery is unavailable because Codex was not found at {DescribeExecutablePath(executablePath)}.");
             }
 
-            await client.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            await client.InitializeAsync(deadline.Token).ConfigureAwait(false);
 
-            CodexModelListResult result = await client.ListModelsAsync(new CodexModelListOptions(), cancellationToken).ConfigureAwait(false);
+            CodexModelListResult result = await client.ListModelsAsync(new CodexModelListOptions(), deadline.Token).ConfigureAwait(false);
             List<CodexModelVm> models = result.Models
                 .Select(ToModelVm)
                 .OrderByDescending(model => model.IsDefault)
@@ -71,6 +74,10 @@ internal static class CodexModelDiscovery
                 models,
                 true,
                 $"Live model discovery returned {models.Count} model{(models.Count == 1 ? string.Empty : "s")} from {DescribeExecutablePath(executablePath)}.");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return CreateFallbackCatalog("CLI discovery timed out. Start the bot and use /runtime for recovery.");
         }
         catch (CodexCapabilityNotSupportedException exception)
         {
@@ -115,12 +122,17 @@ internal static class CodexModelDiscovery
             CodexTextFormatting.RepairUtf8Mojibake(model.AvailabilityNux?.Message));
     }
 
-    private static string? ResolveCodexExecutablePath(LocalSettingsSnapshot snapshot)
-        => !string.IsNullOrWhiteSpace(snapshot.CodexPathOverride)
+    internal static string? ResolveCodexExecutablePath(LocalSettingsSnapshot snapshot)
+    {
+        string root = string.IsNullOrWhiteSpace(snapshot.DataRoot)
+            ? CodexTelegramDataRoot.GetDefaultDataRoot(snapshot.InstanceId) : Path.GetFullPath(snapshot.DataRoot);
+        string? configured = !string.IsNullOrWhiteSpace(snapshot.CodexPathOverride)
             ? snapshot.CodexPathOverride
             : !string.IsNullOrWhiteSpace(snapshot.TelegramBotCodexExecutablePath)
                 ? snapshot.TelegramBotCodexExecutablePath
                 : Environment.GetEnvironmentVariable("CODEX_PATH");
+        return RuntimeSetup.SelectedExecutable(root) ?? RuntimeSetup.ResolveExternal(configured) ?? configured;
+    }
 
     private static string DescribeExecutablePath(string? value)
         => string.IsNullOrWhiteSpace(value) ? "PATH" : value;

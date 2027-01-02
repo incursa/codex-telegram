@@ -96,8 +96,8 @@ Have these ready before you touch the config:
 
 1. A Telegram account.
 2. A Telegram bot token from BotFather.
-3. Your numeric Telegram user ID.
-4. A local Codex CLI installation that already works in a terminal.
+3. A private chat with the bot for capturing your numeric Telegram user ID.
+4. Access to a browser on the bot host or an existing CLI account.
 5. An OpenAI API key if you want voice-note transcription.
 6. `ffmpeg` on `PATH` if you want reliable voice-note support and Telegram audio must be transcoded.
 7. At least one directory you want to use as a workspace root.
@@ -123,15 +123,7 @@ Follow this sequence:
 5. Copy the token BotFather gives you.
 6. Keep that token private. Anyone with the token can control the bot.
 
-Optional BotFather steps that are worth doing:
-
-1. `/setdescription` to add a short explanation of what the bot does.
-2. `/setabouttext` to add a slightly longer summary.
-3. `/setuserpic` to give the bot a recognizable avatar.
-4. `/setcommands` if you want Telegram's UI to show a command list.
-5. `/revoke` if you ever leak the token and need to rotate it.
-
-Copy-paste BotFather text, command lists, and recommended first-release settings are in [botfather.md](botfather.md).
+The wizard can complete [Telegram setup](botfather.md) after you pair. Choose **Private setup** for a new private bot. It turns off group joins, enables group privacy, fills empty public profile fields and installs the command picker and Menu button. For an existing group bot, choose **Commands and Menu only** to keep its profile and group settings. Press Enter to skip remote changes.
 
 If you expect to use the bot in groups or forums, also review:
 
@@ -228,7 +220,7 @@ Treat the wizard's ending message as an outcome, not as proof that every integra
 | Automatic user capture timed out or was skipped | No qualifying private setup message was observed. | Enter the numeric ID manually, or run `/whoami` as the documented fallback while the allowlist is empty. |
 | Cancelled or unable to write settings | No usable setup file was produced. | Correct the path/permissions and rerun the wizard. |
 
-The wizard can optionally apply the app-owned command list, menu button, and operator-approved profile text through the Bot API. This is a one-time setup action, not background synchronization. Group-join setting, privacy mode, and any skipped or failed operation remain manual BotFather work; use [botfather.md](botfather.md).
+Retry any failed settings from **Telegram and admins** in the terminal. Choose **Telegram setup** and verify the target username. The wizard checks each setting and reports what changed. See [BotFather setup](botfather.md) for manual alternatives.
 
 ### 3. User secrets
 
@@ -368,7 +360,7 @@ Configuration behavior:
 
 When you launch the app for the first time, work through this list in order.
 
-1. Make sure the `codex` CLI works in a normal terminal session.
+1. Choose a private, writable data folder outside all workspaces.
 2. Make sure the Telegram bot token is configured.
 3. Make sure `TelegramBot.Enabled` is `true`.
 4. Start with an empty `AllowedUserIds` list only long enough to complete the setup-code capture or run `/whoami`.
@@ -377,7 +369,7 @@ When you launch the app for the first time, work through this list in order.
 7. Set a workspace root that includes the repositories you want to work on.
 8. Set a default working directory for Codex.
 9. Configure OpenAI only if you plan to use voice notes.
-10. Start the bot.
+10. Start the bot and send `/runtime` in private chat.
 
 If the menu shows warnings, do not ignore them casually. They usually mean one of the required pieces is still missing.
 If you leave workspace roots or the default working directory unset, the runtime falls back to the process current directory. That fallback exists for development convenience only; public, shared, or recorded setups should use explicit roots and an explicit default working directory.
@@ -454,7 +446,7 @@ Do this before you start using the bot seriously:
 1. Add the parent directories where your real work lives to `CodexTelegram:Workspace:WorkspaceRoots`.
 2. Set `CodexTelegram:Context:WorkingDirectory` to the directory you want Codex to start in by default.
 3. Set `TelegramBot:DefaultWorkingDirectory` if you want brand-new sessions to fall back to a specific directory when no project is selected yet.
-4. If `codex` is not already on `PATH`, set `Codex:CodexPathOverride`, `TelegramBot:CodexExecutablePath`, or `CODEX_PATH`. The startup menu uses that effective executable path for live Codex model discovery.
+4. To use an external executable outside `PATH`, set `Codex:CodexPathOverride`, `TelegramBot:CodexExecutablePath`, or `CODEX_PATH`. The startup menu uses that effective executable path for live Codex model discovery.
 
 Useful related settings:
 
@@ -469,6 +461,15 @@ Useful related settings:
 9. `CodexTelegram:Workspace:DataRoot` moves the local state files somewhere other than the default user application data folder.
 
 The bootstrap menu offers direct pickers for the common values in items 3 through 5, which avoids typing model IDs or effort names from memory.
+
+## Install and sign in from private chat
+
+1. Run the local wizard. At the bot token prompt, paste the BotFather token locally or type `!env` to use `TELEGRAM_BOT_TOKEN` without saving it. Keep that environment variable available on subsequent launches if you choose this option. Send the displayed setup code only to the bot in private and confirm the captured user locally. Skip optional voice and profile setup if you don’t need them.
+2. Start polling even if model discovery is unavailable. The single allowed user controls CLI setup. With several allowed users, set `TelegramBot:RuntimeOperatorUserId` to one of their numeric IDs and restart. Groups and topics cannot administer the CLI.
+3. Send `/runtime`. If the executable is missing, send `/runtime install confirm`. The bot downloads and verifies the stable native package, then checks its version and app-server. You don’t need Node or a system-wide CLI installation.
+4. When prompted, send `/runtime login confirm` while at the host. Finish in the browser there within five minutes. Keep passwords, codes, callback URLs and keys out of Telegram. The CLI handles authentication under the bot’s OS account. On a headless host, send `/runtime device` for directions. Enable [device code login](https://developers.openai.com/codex/auth/#login-on-headless-devices) in account security settings or ask the workspace admin to enable it. Let active work finish. From a private interactive terminal on the host, run `Incursa.Codex.Telegram --device-login` as the service user with the same environment and settings. Include `--config <settings-file>` if the bot uses a custom file. The bot opens the selected CLI’s device flow without starting a second poller. Follow the terminal instructions in your own browser. Avoid shared terminals, transcript recording and redirection. The voice transcription key is unrelated.
+5. If the reply says “Next start”, let work finish and restart the **bot** with the same settings and data directory. Send `/runtime status` again. Credentials and a responding app-server establish local readiness. Check service access with a short prompt in a disposable project.
+6. Use `/status` for the selected session or `/sessions` and `/use` to reselect one. For a new workspace, choose a project and send `/new`. Check `/queue` and `/tail` before resending anything interrupted.
 
 ## Verify The Private Chat Flow
 
@@ -736,15 +737,9 @@ Use `/send <text>` when you want to force a message into the active session.
 
 ### The bot cannot find `codex`
 
-Check these:
+Send `/runtime status` to check the selected executable and `/runtime check` to compare versions. If setup fails, see [CLI recovery](operations.md#cli-maintenance). An external CLI can also be selected with an absolute executable path in `Codex:CodexPathOverride`, `TelegramBot:CodexExecutablePath` or `CODEX_PATH` when there is no managed selection.
 
-1. `codex` is installed.
-2. `codex` is on `PATH`.
-3. `Codex:CodexPathOverride` is set if `codex` is not on `PATH`.
-4. `TelegramBot:CodexExecutablePath` is set if you prefer that config key.
-5. `CODEX_PATH` is correct if you are using the environment-variable fallback.
-
-The bot does not provision Codex authentication. Confirm authentication by running the same executable as the bot, under the same OS account and process environment. For two instances that need separate Codex identities, use separate OS accounts or a Codex-supported per-process auth location; do not put auth state in either `appsettings.Local.json` or a repository. The Telegram bot token and Codex auth are separate credentials.
+For two instances that need separate Codex identities, use separate OS accounts or a Codex-supported per-process auth location; do not put auth state in either `appsettings.Local.json` or a repository. The Telegram bot token and Codex auth are separate credentials.
 
 ### Voice notes fail
 
