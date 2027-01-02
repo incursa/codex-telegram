@@ -8,6 +8,8 @@ using Microsoft.Extensions.Options;
 
 namespace Incursa.Codex.Telegram.Telegram;
 
+internal enum DispatchOutcome { Accepted, NotSent, Unknown }
+
 internal interface ITelegramBotStateStore
 {
     Task<UpdateClaim> ClaimUpdateAsync(long updateId, CancellationToken cancellationToken);
@@ -73,6 +75,16 @@ internal interface ITelegramBotStateStore
     Task<bool> IsSessionForgottenAsync(string sessionId, CancellationToken cancellationToken);
 
     Task<IReadOnlyCollection<string>> GetForgottenSessionIdsAsync(CancellationToken cancellationToken);
+
+    Task SetQueuePausedAsync(TelegramConversationScope scope, bool paused, CancellationToken token);
+
+    Task<bool> IsQueuePausedAsync(TelegramConversationScope scope, CancellationToken token);
+
+    Task<TelegramQueuedPrompt?> ClaimPromptAsync(string id, long owner, TelegramConversationScope scope, CancellationToken token);
+
+    Task FinishPromptAsync(TelegramQueuedPrompt prompt, DispatchOutcome outcome);
+
+    Task<bool> ResolveDispatchAsync(string dispatchId, long owner, TelegramConversationScope scope, bool retry, CancellationToken token);
 
     Task EnqueueQueuedPromptAsync(TelegramQueuedPrompt prompt, CancellationToken cancellationToken);
 
@@ -478,6 +490,115 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
         return state.ForgottenSessionIds.ToArray();
     }
 
+    public Task SetQueuePausedAsync(TelegramConversationScope scope, bool paused, CancellationToken token)
+        => MutateAsync(state =>
+        {
+            if (paused)
+            {
+                state.PausedQueues.Add(scope.ToStorageKey());
+            }
+            else
+            {
+                state.PausedQueues.Remove(scope.ToStorageKey());
+            }
+            return state;
+        }, token);
+
+    public async Task<bool> IsQueuePausedAsync(TelegramConversationScope scope, CancellationToken token)
+        => (await LoadStateAsync(token)).PausedQueues.Contains(scope.ToStorageKey());
+
+    // Claims survive process death. Only this instance knows which sends are still in progress.
+    private readonly HashSet<string> _sending = [];
+
+    public async Task<TelegramQueuedPrompt?> ClaimPromptAsync(string id, long owner, TelegramConversationScope scope, CancellationToken token)
+    {
+        await _gate.WaitAsync(token);
+        try
+        {
+            TelegramBotState state = await LoadStateCoreAsync(token);
+            int index = state.QueuedPrompts.FindIndex(item => item.Id == id && item.UserId == owner && item.ConversationScope == scope);
+            if (index < 0)
+            {
+                return null;
+            }
+
+            TelegramQueuedPrompt prompt = state.QueuedPrompts[index];
+            if (prompt.Paused || state.QueuedPrompts.Any(item => item.DispatchId != null && string.Equals(item.SessionId, prompt.SessionId, StringComparison.OrdinalIgnoreCase)))
+            {
+                return null;
+            }
+
+            string dispatchId = Guid.NewGuid().ToString("N");
+            prompt = prompt with { DispatchId = dispatchId, Sending = true };
+            state.QueuedPrompts[index] = prompt;
+            await SaveStateCoreAsync(state, token);
+            _sending.Add(dispatchId);
+            return prompt;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task FinishPromptAsync(TelegramQueuedPrompt prompt, DispatchOutcome outcome)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            if (prompt.DispatchId is not { } id || !_sending.Remove(id) || outcome == DispatchOutcome.Unknown)
+            {
+                return;
+            }
+
+            TelegramBotState state = await LoadStateCoreAsync(CancellationToken.None);
+            int index = state.QueuedPrompts.FindIndex(item => item.DispatchId == id);
+            if (index >= 0)
+            {
+                ResolveDispatch(state, index, outcome == DispatchOutcome.NotSent);
+                await SaveStateCoreAsync(state, CancellationToken.None);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> ResolveDispatchAsync(string dispatchId, long owner, TelegramConversationScope scope, bool retry, CancellationToken token)
+    {
+        await _gate.WaitAsync(token);
+        try
+        {
+            TelegramBotState state = await LoadStateCoreAsync(token);
+            int index = state.QueuedPrompts.FindIndex(item => item.DispatchId == dispatchId && item.UserId == owner && item.ConversationScope == scope);
+            if (index < 0 || _sending.Contains(dispatchId))
+            {
+                return false;
+            }
+
+            ResolveDispatch(state, index, retry);
+            await SaveStateCoreAsync(state, token);
+            return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private static void ResolveDispatch(TelegramBotState state, int index, bool retry)
+    {
+        if (retry)
+        {
+            state.QueuedPrompts[index] = state.QueuedPrompts[index] with { DispatchId = null, Sending = false };
+        }
+        else
+        {
+            state.QueuedPrompts.RemoveAt(index);
+        }
+    }
+
     public Task EnqueueQueuedPromptAsync(TelegramQueuedPrompt prompt, CancellationToken cancellationToken)
         => MutateAsync(state =>
         {
@@ -645,6 +766,8 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
                 unavailableConversations.Select(conversation => conversation.ToStorageKey()),
                 StringComparer.OrdinalIgnoreCase);
             TelegramBotState state = await LoadStateCoreAsync(cancellationToken).ConfigureAwait(false);
+            unavailableConversationKeys.UnionWith(state.PausedQueues);
+            unavailable.UnionWith(state.QueuedPrompts.Where(item => item.DispatchId != null).Select(item => item.SessionId));
             TelegramQueuedPrompt? prompt = state.QueuedPrompts
                 .OrderBy(item => item.EnqueuedAt)
                 .Where(item => !unavailable.Contains(item.SessionId))
@@ -712,6 +835,15 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
         await using FileStream stream = File.OpenRead(statePath);
         TelegramBotState? state = await JsonSerializer.DeserializeAsync<TelegramBotState>(stream, _jsonOptions, cancellationToken).ConfigureAwait(false);
         state ??= new TelegramBotState();
+        for (int i = 0; i < state.QueuedPrompts.Count; i++)
+        {
+            TelegramQueuedPrompt prompt = state.QueuedPrompts[i];
+            state.QueuedPrompts[i] = prompt with
+            {
+                Sending = prompt.DispatchId is { } id && _sending.Contains(id),
+                Paused = state.PausedQueues.Contains(prompt.ConversationScope.ToStorageKey()),
+            };
+        }
         EnsureUpdateReceipts(state);
         return state;
     }
@@ -813,7 +945,7 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
             && (!conversation.HasValue || prompt.ConversationScope == conversation.Value);
 
     private static bool IsOwnedPromptIdMatch(TelegramQueuedPrompt prompt, string promptId, long? ownerUserId)
-        => IsPromptIdMatch(prompt, promptId)
+        => prompt.DispatchId is null && IsPromptIdMatch(prompt, promptId)
             && (!ownerUserId.HasValue || prompt.UserId == ownerUserId.Value);
 
     private static bool IsPromptIdMatch(TelegramQueuedPrompt prompt, string promptId)
@@ -860,6 +992,8 @@ internal sealed class TelegramBotStateStore : ITelegramBotStateStore, IDisposabl
         public List<string> ForgottenSessionIds { get; set; } = [];
 
         public List<long> TrustedChatIds { get; set; } = [];
+
+        public HashSet<string> PausedQueues { get; set; } = [];
 
         public List<TelegramQueuedPrompt> QueuedPrompts { get; set; } = [];
 

@@ -43,169 +43,53 @@ Behavior:
 
 The menu's live model and effort pickers are convenience aids. If discovery is unavailable, choose a curated value or enter a known value manually, then verify the resulting session with `/status`. A picker value is not proof that the selected model is available to the authenticated Codex account.
 
-Callout:
+Use **Telegram and admins** and choose **Telegram setup** to update the command picker, apply private settings or customize the public profile. Press Enter to skip. For group bots, choose the menu-only option. See [BotFather setup](botfather.md) for the exact changes.
 
-> The default settings file lives beside the executable, not wherever your shell happens to be when you launch the app. Keep the binary in a stable app folder so the settings path stays predictable.
+## Home
 
-## Navigation Buttons
-
-Most command replies include a final row of navigation buttons:
-
-| Button | Action |
-| --- | --- |
-| `Sessions` | Opens the session list. |
-| `Projects` | Opens the project list. |
-| `Help` | Shows the built-in help text. |
-
-Behavior:
-
-1. Buttons run callback actions in the same Telegram conversation.
-2. The bot edits the original message when possible.
-3. If a reply is split into multiple Telegram messages, buttons appear on the final chunk.
-
-## Project Buttons
-
-`/projects` adds `Use` buttons when projects are available.
-
-Button labels:
+Send `/home`, `/menu` or `/start`. With a selected session, Home shows the session name, where new work starts, and any waiting or uncertain sends. For example, a general-purpose bot shows these choices.
 
 ```text
-Use
-Use 1
-Use 2
+Home · Checkout fixes
+New sessions · storefront
+Send a message to continue.
+
+[ Session     ] [ Queue    ]
+[ New session ] [ Sessions ]
+[ Projects    ] [ Usage    ]
+[ Settings    ] [ Help     ]
 ```
 
-Behavior:
+A repository bot shows **Repository** instead of **Projects**. With no session selected, the private operator also gets **CLI setup** and **Bot menu**. A message can start a session automatically once the runtime and workspace are ready. With an empty project list, the private operator can also tap **New session** to use the valid default folder shown on Home.
 
-1. If there is only one project, the button is labeled `Use`.
-2. If there are multiple projects, buttons are numbered to match the visible list.
-3. Tapping a button selects that project for the current conversation.
-4. Project selection does not automatically create a Codex session; use `/new` or send a message after selecting.
+- **Help** groups actions by task. **Commands** or `/help all` opens the longer reference.
+- **Settings** links to reply style, usage and private text input preferences. Model and thinking choices appear for a selected session.
+- In private chat the operator also gets CLI setup, machines and **Update bot menu**. Check the preview before choosing **Apply menu**. This updates Telegram's default slash commands and Menu button for everyone. It preserves Mini App buttons. It doesn't install a new bot or CLI version. See [Telegram setup](botfather.md).
+- Most menus update in place. **Home** and **Session** return to the main controls. The live card keeps updating while its buttons open separate messages. On a long reply only the last part has buttons.
 
-## Session Buttons
+## Choose a project or session
 
-`/sessions`, `/status`, and `/tail` can include session buttons.
+**Projects** chooses where new sessions start. **Sessions** chooses an existing conversation and follows its output. The current selection has a check mark. Choose a name directly. **Previous** and **Next** move through five choices at a time. The picker hides local paths.
 
-Button labels:
+Use **History** in the session list to browse older work, or `/sessions all 20`. **Show more** expands a shorter list. Choose **New session** to start fresh in the current project. For a new local project use `/project add <absolute path>` in a private chat.
 
-```text
-Use
-Use 1
-Use 2
-```
+## Session controls
 
-Behavior:
+Open **Session**, `/status` or, in private chat, `/panel`. The first lines show the state, elapsed time or last activity, and any problem that needs attention. The remaining lines show the model, thinking effort, reply style, queue count and available usage.
 
-1. If there is only one listed session, the button is labeled `Use`.
-2. If there are multiple sessions, buttons are numbered to match the visible list.
-3. Tapping a button selects that session for the current conversation.
-4. Selecting a session also follows live output for that session.
+- **Add input** opens a draft. **History** shows recent replies. **Queue** lists pending work.
+- During work, use **Steer** for a correction or **Queue next** for later. In private chat, **Interrupt and pause queue** asks the local runtime to stop the current turn and holds queued messages. Check History before resuming.
+- **Answer question** appears for a pending plan question. Use **More** then **Approvals** to review it and recent decisions in private chat.
+- **More** also opens updates, usage, reply style, diagnostics and session settings. **Stop session** asks before clearing that session's queue.
+- **Refresh** checks the same session. **Home** shows the current selection for the chat.
 
-Session replies created by `/new` or `/use` usually suppress redundant `Use` buttons because the session is already selected.
+## Model and thinking
 
-## Model Menu
+Open **Model** or **Thinking** from Settings or the session's **More** menu. A check mark identifies the current choice. Selecting a button updates that session. Up to eight models are shown. For other available models, use `/model <model> thinking <effort>`. Use `/thinking <effort>` to change only the reasoning effort.
 
-Open the model menu:
+## Reply style
 
-```text
-/model
-```
-
-Expected layout:
-
-```text
-Model settings:
-Session: release-demo
-Model: gpt-5.4
-Thinking: high
-Rate limits (pro): 5-hour block: 83%, resets 8:30 AM; weekly block: 52%, resets May 10 6:00 AM
-Available thinking: low, medium, high, xhigh
-Use /model <model> thinking <effort>. Examples:
-- /model gpt-5.4 thinking high
-- /model gpt-5.4-mini thinking medium
-Voice phrase: Codex settings model gpt-5.4-mini thinking high: <prompt>
-```
-
-Button behavior:
-
-1. Model buttons show available Codex models when the Codex gateway reports them.
-2. The selected model is marked with `[x]`.
-3. Up to eight model buttons are shown.
-4. Tapping a model updates the active session and redraws the model menu.
-5. `Back` returns to the session status view.
-
-The `Rate limits` line is compact by design. Use `/usage` for full details and setup errors.
-
-If a button is unavailable or Telegram shows an old menu, use the slash command equivalent. The app owns callback and command behavior and can apply its command list/menu button during guided setup; there is no background sync. Use BotFather manually for profile text, privacy/group settings, or any setup operation reported as skipped or failed.
-
-Manual equivalent:
-
-```text
-/model gpt-5.4 thinking high
-```
-
-## Thinking Menu
-
-Open the thinking menu:
-
-```text
-/thinking
-```
-
-Button behavior:
-
-1. Thinking buttons show available reasoning efforts when known.
-2. The selected effort is marked with `[x]`.
-3. Tapping an effort updates only the active session thinking effort.
-4. `Back` returns to the session status view.
-
-Manual equivalent:
-
-```text
-/thinking high
-```
-
-Supported common values:
-
-```text
-minimal
-low
-medium
-high
-xhigh
-```
-
-The exact available values can depend on the selected Codex model.
-
-## Status Buttons
-
-Open status:
-
-```text
-/status
-```
-
-Expected content:
-
-1. Session name.
-2. Session status.
-3. Working directory.
-4. Model, thinking effort, and plan-mode thinking effort.
-5. Compact rate limits when available.
-6. Created and last-activity age.
-7. Short `/use` command.
-8. Exit code or last error when present.
-
-Buttons:
-
-1. `Use` when viewing a non-selected session.
-2. `Output Mode` opens the presentation-mode picker.
-3. `Show Updates` opens retained operational turn history for the selected session.
-4. Navigation buttons for sessions, projects, and help.
-
-## Output Mode
-
-The `Output Mode` button opens the same presentation choices as `/output mode`:
+The operator can use **Settings** then **Reply style** or `/output mode` in private chat. Changes affect every chat on the running bot. Choose **Use default** to clear the override. Restarting also restores the configured style. If you switch away from **Live card** while a request runs, the bot stops progress updates and tries to mark the existing card as finished when the request ends.
 
 | Choice | Behavior |
 | --- | --- |
@@ -213,34 +97,43 @@ The `Output Mode` button opens the same presentation choices as `/output mode`:
 | `Verbose` | Durable progress and update messages according to the normal filters. |
 | `LiveCard` | Progress is projected into one editable card; final output remains durable. |
 | `Balanced` | Concise lifecycle/tool milestones plus sparse pulses for routine work; final output, errors, approvals, and artifacts remain durable. |
-| `FinalOnly` | Suppresses ordinary progress/update chatter while retaining attention-worthy output. |
-| `Reset` | Clears the runtime override and returns to configured `TelegramOutput:PresentationMode`. |
+| **Final only** (`FinalOnly`) | Typing, then the answer. Questions, errors and files still arrive. |
+| **Use default** | Clears the runtime override and returns to configured `TelegramOutput:PresentationMode`. |
 
 `milestones` and `milestone` are slash-command aliases for `Balanced`. The presentation picker does not change `TelegramOutput:TextFormat`: `PlainText` is the default, while `SafeMarkdownV2` is an opt-in constrained formatter. Unsupported transports and unsafe chunk boundaries fall back to plain text. Use the slash command when a stale picker is unavailable.
 
-## Live Turn Card
+## Live turn card
 
-In `LiveCard` and `FinalOnly` output modes, progress and update events can be projected into one editable live turn card instead of a stream of chat messages. `Compact` mode is the default and uses sparse chronological still-working pulses instead of an editable card. `Balanced` keeps routine progress quiet while publishing milestones and the same sparse pulses. In `LiveCard`, the card keeps a visible `Latest` line for assistant output and a separate `Activity` line for ephemeral internal work. The card does not show the internal Codex turn ID, and a retry or internal restart keeps editing the same card in place.
+Use `/output mode live` to follow work in one editable message. The first line shows the state and elapsed time. A short activity and a preview of the latest reply appear when available. The timer keeps updating during quiet periods.
 
-Expected content:
+```text
+Working · 1m 24s
+Running a command
 
-1. Session ID.
-2. State such as `Codex is working`, `Codex finished; sending remaining Telegram output`, or `Codex failed`.
-3. Activity summary for ephemeral internal work, when present.
-4. Captured update count and suppressed progress count.
-5. Artifact count.
-6. Final-response capture status.
-7. Telegram delivery state.
-8. Latest meaningful assistant update, shown last so the newest visible content is easy to scan.
+I found the failing test. I’m checking the fix now.
+```
 
-Buttons:
+- **Updates** opens recent activity. You can also use `/turn updates`.
+- **Controls** opens the session panel. Use `/panel` to open it directly.
 
-1. `Show Updates` opens retained user-facing turn history.
-2. `Show Full Turn` opens retained operational history for the turn.
-3. `Trace` opens diagnostics when available.
-4. `Refresh` redraws the session status card.
+Replies and errors arrive separately. When the card says **Done**, **Stopped** or **Failed**, a queued message can still be on its way. Internal retries keep the same card. A new request after completion gets a fresh card near its prompt.
 
-The live card is a control/status surface only. Final assistant output is still sent as normal durable Telegram message chunks, followed by the `~~ fin ~~` marker when the Codex turn completes.
+In private chat, send `/live` or open **Session** and tap **Live here** to bring the current card to the bottom. This works even if you hid the old message. It doesn't repeat the request or switch the reply style.
+
+Telegram doesn't tell the bot where you've scrolled. For a running local turn in the selected private session, the bot checks every five seconds for two newer bot messages or one longer than 320 characters. It skips other live cards and repeated edits. After the first ten seconds it can post a replacement without sound, at most once a minute. It waits while a question needs an answer or messages are waiting for delivery. When possible it changes the previous card to “Progress continues below.” and removes its buttons. It doesn't pin or delete messages. Set `TelegramOutput:KeepLiveCardRecent` to `false` to keep only manual moves.
+
+## Quiet replies
+
+For a conversation with typing and the answer, the operator can set two preferences in private chat.
+
+1. Under **Settings** → **Reply style**, choose **Final only**. This applies to all chats on the running bot.
+2. Under **Settings** → **Text input**, choose **Send directly**. Short messages in this conversation start work immediately when idle. Busy sessions, voice notes, files and long pastes still use drafts. An existing draft keeps accepting input. Choose **Draft first** to review every prompt before the send timer runs out.
+
+Each preference has its own **Use default** button. Both overrides clear on restart. To skip the draft for just one request, send `/send check the tests`.
+
+While local work runs, look for Telegram's typing indicator. Open **Session** any time to check progress. You can still answer questions, receive files and see failures.
+
+Reply style doesn't change the model or its reasoning effort. Choose **Compact** for occasional reminders or **Balanced** for short milestones.
 
 ## Tail Output
 

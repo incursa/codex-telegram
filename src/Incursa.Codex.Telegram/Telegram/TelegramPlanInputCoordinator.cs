@@ -8,6 +8,8 @@ namespace Incursa.Codex.Telegram.Telegram;
 
 internal interface ITelegramPlanInputCoordinator
 {
+    TelegramSessionStatusCard? Review(TelegramConversationScope scope, string sessionId) => null;
+
     JsonObject? HandleApprovalRequest(string action, JsonObject? request);
 
     Task<bool> TryAnswerPendingAsync(
@@ -58,6 +60,12 @@ internal sealed class TelegramPlanInputCoordinator : ITelegramPlanInputCoordinat
         _logger = logger;
         _timeProvider = timeProvider;
     }
+
+    public TelegramSessionStatusCard? Review(TelegramConversationScope scope, string sessionId)
+        => _pendingByConversation.TryGetValue(scope, out var pending) && pending.ThreadId == sessionId
+            && !IsExpired(pending) && !pending.Completion.Task.IsCompleted && !pending.Questions.Any(question => question.IsSecret)
+            ? new(FormatPrompt(pending), pending.Buttons ?? [])
+            : null;
 
     public JsonObject? HandleApprovalRequest(string action, JsonObject? request)
     {
@@ -238,6 +246,12 @@ internal sealed class TelegramPlanInputCoordinator : ITelegramPlanInputCoordinat
             return null;
         }
 
+        if (questions.Any(question => question.IsSecret))
+        {
+            _logger.LogWarning("Secret input requires a local session.");
+            return null;
+        }
+
         PendingPlanInputRequest pending = new(
             threadId,
             turnId,
@@ -263,6 +277,7 @@ internal sealed class TelegramPlanInputCoordinator : ITelegramPlanInputCoordinat
     private async Task<int> PublishPromptAsync(PendingPlanInputRequest pending, CancellationToken cancellationToken)
     {
         IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? buttons = BuildAnswerButtons(pending);
+        pending.Buttons = buttons;
         string prompt = FormatPrompt(pending);
         int published = 0;
         foreach (TelegramConversationScope target in pending.Targets)
@@ -681,6 +696,8 @@ internal sealed class TelegramPlanInputCoordinator : ITelegramPlanInputCoordinat
         public IReadOnlyList<PlanInputQuestion> Questions { get; }
 
         public DateTimeOffset ExpiresAt { get; }
+
+        public IReadOnlyList<IReadOnlyList<TelegramReplyButton>>? Buttons { get; set; }
 
         public List<string> OptionTokens { get; } = [];
 

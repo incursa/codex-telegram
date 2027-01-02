@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Incursa.Codex.Telegram.Options;
+using Incursa.Codex.Telegram.Services;
 using Microsoft.Extensions.Options;
 
 namespace Incursa.Codex.Telegram.Telegram;
@@ -33,57 +34,76 @@ internal sealed class TelegramInputBundleCardRenderer : ITelegramInputBundleCard
 
     private string BuildText(TelegramInputBundle bundle, TelegramInputBundleCardBehavior behavior)
     {
-        StringBuilder builder = new();
         if (bundle.Status is not TelegramInputBundleStatus.Capturing)
         {
-            builder.AppendLine(behavior.StatusText);
-            AppendAdvisory(builder, behavior.AdvisoryText);
-            return builder.ToString().TrimEnd();
+            return behavior.StatusText;
         }
 
-        builder.AppendLine(bundle.HasContent ? "Input ready" : "Add input");
-        if (!string.IsNullOrWhiteSpace(bundle.SessionId))
+        StringBuilder builder = new(behavior.StatusText);
+        string name = CodexTextFormatting.ResolveDisplayName(bundle.SessionName, null);
+        if (name.Length > 0 && !name.Equals(bundle.SessionId, StringComparison.OrdinalIgnoreCase)
+            && !name.Contains('\\') && !name.StartsWith('/') && !name.Contains(" /") && !name.Contains(":/"))
         {
-            builder.AppendLine(CultureInfo.InvariantCulture, $"Session: {bundle.SessionName} ({ShortId(bundle.SessionId)})");
+            builder.Append(" · ").Append(TrimPreview(name, 28));
         }
 
-        builder.AppendLine(CultureInfo.InvariantCulture, $"Action: {behavior.PrimaryActionText}");
-        int autoDispatchAfterSeconds = _options.Value.AutoDispatchAfterSeconds;
-        if (bundle.Status is TelegramInputBundleStatus.Capturing && bundle.HasContent && autoDispatchAfterSeconds > 0)
+        builder.AppendLine();
+        if (bundle.HasContent)
         {
-            builder.AppendLine(CultureInfo.InvariantCulture, $"Auto: {behavior.AutoDispatchActionText} after {autoDispatchAfterSeconds.ToString(CultureInfo.InvariantCulture)}s idle");
+            int seconds = _options.Value.AutoDispatchAfterSeconds;
+            if (bundle.ManualDispatchOnly)
+            {
+                builder.AppendLine("Auto-send paused. Choose an action below.");
+            }
+            else if (seconds > 0)
+            {
+                // At dispatch the session may have started or finished work since this card was sent.
+                builder.AppendLine(CultureInfo.InvariantCulture, $"Sends after {seconds}s idle. Queues if busy.");
+            }
+            else
+            {
+                builder.AppendLine("Choose an action when ready.");
+            }
         }
 
-        if (bundle.TextParts.Count > 0)
+        if (!string.IsNullOrEmpty(behavior.AdvisoryText))
         {
-            builder.AppendLine(CultureInfo.InvariantCulture, $"Text: {FormatCount(bundle.TextParts.Count, "part")}, {bundle.CombinedText.Length.ToString(CultureInfo.InvariantCulture)} chars");
+            builder.AppendLine(behavior.AdvisoryText);
         }
 
-        if (bundle.Attachments.Count > 0)
+        string[] parts = bundle.TextParts
+            .Select(part => string.Join(' ', part.PreviewText.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)))
+            .Where(text => text.Length > 0)
+            .ToArray();
+        int images = bundle.Attachments.Count(attachment => attachment.IsImage);
+        List<string> counts = [];
+        AddCount(counts, parts.Length, "message");
+        AddCount(counts, images, "image");
+        AddCount(counts, bundle.Attachments.Count - images, "file");
+        builder.AppendJoin(" · ", counts);
+
+        if (parts.Length == 0 && bundle.TextParts.Count > 0 && bundle.Attachments.Count == 0)
         {
-            builder.AppendLine(CultureInfo.InvariantCulture, $"Attachments: {FormatAttachmentSummary(bundle.Attachments)}");
+            builder.Append("Reply preview unavailable.");
         }
 
-        string combinedText = bundle.CombinedText;
-        if (!string.IsNullOrWhiteSpace(combinedText))
+        if (parts.Length > 0)
         {
-            builder.AppendLine();
-            builder.AppendLine("Preview:");
-            builder.AppendLine(TrimPreview(combinedText, GetPreviewCharacters()));
+            builder.AppendLine().AppendLine();
+            string preview = string.Join(" · ", parts);
+            int limit = GetPreviewCharacters();
+            if (preview.Length > limit && parts.Length > 1)
+            {
+                // Show the latest addition even when the first message fills the entire preview.
+                builder.Append("… ").Append(TrimPreview(parts[^1], limit - 2));
+            }
+            else
+            {
+                builder.Append(TrimPreview(preview, limit));
+            }
         }
-
-        AppendAdvisory(builder, behavior.AdvisoryText);
 
         return builder.ToString().TrimEnd();
-    }
-
-    private static void AppendAdvisory(StringBuilder builder, string? advisoryText)
-    {
-        if (!string.IsNullOrWhiteSpace(advisoryText))
-        {
-            builder.AppendLine();
-            builder.AppendLine(advisoryText);
-        }
     }
 
     private static IReadOnlyList<IReadOnlyList<TelegramReplyButton>> BuildButtons(
@@ -110,43 +130,26 @@ internal sealed class TelegramInputBundleCardRenderer : ITelegramInputBundleCard
             return value;
         }
 
-        return string.Concat(value.AsSpan(0, maxLength).TrimEnd(), "...");
-    }
-
-    private static string ShortId(string value)
-        => value.Length <= 8 ? value : value[..8];
-
-    private static string FormatCount(int count, string singular)
-        => count == 1
-            ? $"1 {singular}"
-            : $"{count.ToString(CultureInfo.InvariantCulture)} {singular}s";
-
-    private static string FormatAttachmentSummary(IReadOnlyCollection<TelegramAttachmentDescriptor> attachments)
-    {
-        string count = FormatCount(attachments.Count, "file");
-        string types = string.Join(
-            ", ",
-            attachments
-                .Select(GetAttachmentType)
-                .Where(type => !string.IsNullOrWhiteSpace(type))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(type => type, StringComparer.OrdinalIgnoreCase));
-        return string.IsNullOrWhiteSpace(types) ? count : $"{count} ({types})";
-    }
-
-    private static string GetAttachmentType(TelegramAttachmentDescriptor attachment)
-    {
-        if (attachment.IsImage)
+        int length = 0;
+        while (length < maxLength - 1)
         {
-            return "image";
+            int next = length + StringInfo.GetNextTextElementLength(value, length);
+            if (next >= maxLength)
+            {
+                break;
+            }
+
+            length = next;
         }
 
-        if (string.IsNullOrWhiteSpace(attachment.ContentType))
-        {
-            return "file";
-        }
+        return value[..length].TrimEnd() + "…";
+    }
 
-        int slashIndex = attachment.ContentType.IndexOf('/', StringComparison.Ordinal);
-        return slashIndex > 0 ? attachment.ContentType[..slashIndex] : attachment.ContentType;
+    private static void AddCount(List<string> counts, int count, string noun)
+    {
+        if (count > 0)
+        {
+            counts.Add(count == 1 ? $"1 {noun}" : $"{count.ToString(CultureInfo.InvariantCulture)} {noun}s");
+        }
     }
 }

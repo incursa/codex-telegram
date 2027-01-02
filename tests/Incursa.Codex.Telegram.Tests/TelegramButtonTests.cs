@@ -48,7 +48,7 @@ public sealed class TelegramButtonTests
 
         IReadOnlyList<string> labels = rows.SelectMany(row => row.Select(button => button.Text)).ToArray();
 
-        Assert.Equal(["Sessions", "Projects", "Help"], labels);
+        Assert.Equal(["Home", "Session"], labels);
     }
 
     private static CodexSessionSummary CreateSession(string id, string name)

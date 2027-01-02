@@ -79,6 +79,9 @@ public sealed class TelegramOutputOptions
     /// </summary>
     public int LiveCardMinEditIntervalSeconds { get; set; } = 3;
 
+    /// <summary>Bring a covered progress card back into view in a private chat.</summary>
+    public bool KeepLiveCardRecent { get; set; } = true;
+
     /// <summary>
     /// Gets or sets the minimum seconds between compact "still working" pulses.
     /// </summary>

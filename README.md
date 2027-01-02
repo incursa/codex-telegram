@@ -33,7 +33,7 @@ The service also has launch modes:
 2. Start it with `--run` to skip the menu and run the hosted services directly.
 3. Start it with `--menu` to force the bootstrap/admin menu.
 4. Use private chat first, then trusted group roots or forum topics only after the private flow works.
-5. Use [docs/usage.md](docs/usage.md) for the user-facing output modes: `Compact`, `Verbose`, `LiveCard`, `Balanced`, and `FinalOnly`.
+5. Choose a [reply style](docs/menus.md#reply-style). For [quiet replies](docs/menus.md#quiet-replies), choose **Final only** and set **Text input** to **Send directly**. Use **Live card** to follow progress and `/live` to bring it back into view.
 
 `CodexTelegram:Mode` controls workspace scope; `TelegramOutput:PresentationMode` controls how turn output is presented. They are independent settings.
 
@@ -54,7 +54,7 @@ Keep these out of version control:
 4. `appsettings.Local.json`.
 5. Local debug traces and private transcripts.
 
-The app does not own or synchronize Codex authentication. Codex authentication belongs to the local Codex installation and the OS/user context that runs it. For separate bot instances, use separate OS identities or Codex-supported per-instance auth homes when you need auth isolation; never copy auth files into a repository or Telegram settings file. Verify each instance by running its configured `codex` executable in the same account/context before starting the bot.
+The app does not own or synchronize Codex authentication. Codex authentication belongs to the local Codex installation and the OS/user context that runs it. For separate bot instances, use separate OS identities or Codex-supported per-instance auth homes when you need auth isolation; never copy auth files into a repository or Telegram settings file. Check each instance with `/runtime status` from the operator’s private chat.
 
 ## Repository Layout
 
@@ -91,7 +91,7 @@ Before starting, have these ready:
 
 1. A Telegram account.
 2. A Telegram bot token from `@BotFather`.
-3. A local Codex CLI installation that already works in a terminal.
+3. Access to a browser on the bot host for first sign-in, or an existing local CLI account.
 4. At least one local repository or workspace directory you want Codex to use.
 5. Optional: an OpenAI API key for voice-note transcription. Install `ffmpeg` only if Telegram audio must be transcoded; Telegram voice notes commonly need it.
 
@@ -100,6 +100,8 @@ This app does not bundle Codex, Telegram credentials, or OpenAI credentials. If 
 For Codex CLI setup, use OpenAI's official [Codex CLI docs](https://developers.openai.com/codex/cli).
 
 ## Quick Start
+
+You can pair the bot on a machine with no CLI. Start the bot, then send `/runtime` in your private chat. Follow the [guided setup](docs/getting-started.md#install-and-sign-in-from-private-chat) to install a private copy, sign in on the host and check readiness. Use `/runtime check` for CLI upgrades. The separate `/update` command manages the bot.
 
 Start by creating a Telegram bot, then follow the complete setup path for your operating system.
 
@@ -115,16 +117,7 @@ In Telegram:
 
 Keep the token private. Anyone with the token can control the bot account.
 
-Recommended BotFather settings for a first private-chat release:
-
-1. Use `/setdescription` and `/setabouttext` to explain that this bot controls a local Codex installation.
-2. Keep group joins disabled unless you intentionally want group support.
-3. Keep privacy mode enabled unless you intentionally need ordinary group text routed to Codex.
-4. Add commands later after the private-chat flow works.
-
-Copy-paste BotFather text, command lists, and privacy recommendations are in [BotFather setup](docs/botfather.md).
-
-BotFather gives you the bot token, but it cannot give you your personal Telegram user ID. On first run, Codex Telegram can validate the bot token, show a random setup code in the terminal, wait for one private message containing that code, and save your user ID automatically.
+The local wizard validates the token and shows a one-time code. Send that code to your bot in private and confirm your user ID on the host. Choose **Private setup** to apply the command picker and Menu button, fill empty public profile fields, disable group joins and enable group privacy. For an existing group bot choose **Commands and Menu only**. See [BotFather setup](docs/botfather.md) for the exact changes and manual alternatives.
 
 ### Windows
 
@@ -146,12 +139,7 @@ Move-Item .\codex-telegram-win-x64.exe C:\tools\codex-telegram\codex-telegram.ex
 Set-Location C:\tools\codex-telegram
 ```
 
-4. Confirm Codex works locally before involving Telegram.
-
-```powershell
-codex --version
-codex
-```
+4. Choose a private data folder outside the workspace. The CLI can be installed after pairing.
 
 5. Start the setup menu from the app folder.
 
@@ -167,7 +155,7 @@ Use these values as a starting point:
 Telegram bot token: <token from BotFather>
 Telegram polling: enabled
 Admin user ID: let the wizard capture it by sending one private Telegram message to the bot
-Codex executable path: leave blank if codex is on PATH, otherwise set the full codex.exe path
+Codex executable path: leave blank for guided setup or PATH discovery
 Workspace root: C:\src
 Default working directory: C:\src\your-repo
 OpenAI transcription: only if you want voice notes
@@ -187,6 +175,7 @@ Keep that terminal open, or run the app under your preferred Windows service man
 8. In the private Telegram chat, run the first private Codex session.
 
 ```text
+/runtime
 /doctor
 /projects
 /project add C:\src\your-repo
@@ -269,12 +258,7 @@ chmod +x ~/tools/codex-telegram/codex-telegram
 cd ~/tools/codex-telegram
 ```
 
-5. Confirm Codex works locally before involving Telegram.
-
-```bash
-codex --version
-codex
-```
+5. Choose a private data folder outside the workspace. The CLI can be installed after pairing.
 
 6. Start the setup menu from the app folder.
 
@@ -290,7 +274,7 @@ Use these values as a starting point:
 Telegram bot token: <token from BotFather>
 Telegram polling: enabled
 Admin user ID: let the wizard capture it by sending one private Telegram message to the bot
-Codex executable path: leave blank if codex is on PATH, otherwise set the full codex path
+Codex executable path: leave blank for guided setup or PATH discovery
 Workspace root: /home/you/src
 Default working directory: /home/you/src/your-repo
 OpenAI transcription: only if you want voice notes
@@ -310,6 +294,7 @@ Keep that terminal open, or run the app under systemd, tmux, screen, or another 
 9. In the private Telegram chat, run the first private Codex session.
 
 ```text
+/runtime
 /doctor
 /projects
 /project add /home/you/src/your-repo
@@ -353,12 +338,7 @@ cd ~/tools/codex-telegram
 xattr -d com.apple.quarantine ~/tools/codex-telegram/codex-telegram
 ```
 
-6. Confirm Codex works locally before involving Telegram.
-
-```bash
-codex --version
-codex
-```
+6. Choose a private data folder outside the workspace. The CLI can be installed after pairing.
 
 7. Start the setup menu from the app folder.
 
@@ -374,7 +354,7 @@ Use these values as a starting point:
 Telegram bot token: <token from BotFather>
 Telegram polling: enabled
 Admin user ID: let the wizard capture it by sending one private Telegram message to the bot
-Codex executable path: leave blank if codex is on PATH, otherwise set the full codex path
+Codex executable path: leave blank for guided setup or PATH discovery
 Workspace root: /Users/you/src
 Default working directory: /Users/you/src/your-repo
 OpenAI transcription: only if you want voice notes
@@ -394,6 +374,7 @@ Keep that terminal open, or run the app under launchd, tmux, screen, or another 
 10. In the private Telegram chat, run the first private Codex session.
 
 ```text
+/runtime
 /doctor
 /projects
 /project add /Users/you/src/your-repo
@@ -428,12 +409,19 @@ Please review the current project and tell me the three most important setup ris
 
 After a successful test, you should see the transcription in Telegram before the Codex response starts.
 
-## Day-To-Day Commands
+## Chat controls
+
+Open `/home` or `/menu` to switch sessions, review the queue or open Settings. **Session** shows the current work. **More** opens approvals, diagnostics and session options. The private operator can use **Settings** to change the reply style across chats, manage the CLI or preview a refresh of Telegram’s default command picker. See [Menus and buttons](docs/menus.md).
+
+## Day-to-day commands
 
 | Command | Use |
 | --- | --- |
+| `/panel` | Open session controls, review questions and recover queued work in private chat. |
+| `/workers` | Check machine capacity and confirm drain or resume as the designated operator. |
+| `/runtime` | Check CLI readiness, sign in on the host, or manage the private installation. |
 | `/doctor` | Explain authorization, routing, active project/session, workspace roots, queue state, and next action. |
-| `/help` | Show the built-in command summary. |
+| `/help` | Browse help by task. Use `/help all` for the command list. |
 | `/whoami` | Show Telegram user, chat, and topic IDs for setup and troubleshooting. |
 | `/version` | Show the running app version. |
 | `/trust` | Trust the current group or forum chat for allowlisted users. |
@@ -445,7 +433,8 @@ After a successful test, you should see the transcription in Telegram before the
 | `/sessions` | Show active and Telegram-managed sessions. |
 | `/sessions all [count]` | Show older Codex history. |
 | `/use <sessionId>` | Resume an existing session. |
-| `/send <text>` | Explicitly send text when privacy mode or chat type prevents normal auto-routing. |
+| `/live` | Bring the running live card to the bottom of a private chat. |
+| `/send <text>` | Send a text request directly, skipping the input draft. |
 | `/steer <text>` | Add guidance to a currently active turn. |
 | `/queue` | View queued prompts for the conversation, then edit, delete, or send one now. |
 | `/model` | Show or change the active session model. |
@@ -558,7 +547,7 @@ The `docs/` tree is source-authored documentation.
 
 The docs sync workflow uses `docs.site.json` and `.github/workflows/sync-docs.yml` to mirror that tree into `incursa-docs/src/content/docs/open-source/codex-telegram/`. Edit the source files in this repository, not the mirrored copies in `incursa-docs`.
 
-The app owns command parsing and built-in `/help`. During guided setup it can optionally apply the app-owned command list and Telegram menu button through the Bot API; this is a one-time setup action, not background synchronization. BotFather remains the manual owner for description/about text, group-join setting, privacy setting, and any command/profile operation the setup pass skips or cannot apply. Use `/help` or the command reference if Telegram's picker is stale or unavailable.
+Use `/home` and **Settings** in the operator's private chat to update the Telegram menu. For optional profile and privacy changes, use the local [Telegram setup wizard](docs/botfather.md). These changes require a deliberate choice and never run in the background.
 
 ## Known Gaps
 

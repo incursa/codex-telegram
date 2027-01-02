@@ -28,6 +28,7 @@
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <EmbeddedResource Include="..\..\docs\assets\codex-telegram-logo.jpg" LogicalName="TelegramProfile.jpg" />
     <None Include="..\..\docs\assets\codex-telegram-logo.png"
           Link="Assets\codex-telegram-logo.png"
           CopyToOutputDirectory="PreserveNewest"

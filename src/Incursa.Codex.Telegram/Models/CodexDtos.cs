@@ -581,10 +581,12 @@ internal sealed class CodexTurnSubmission : CodexThreadContextSubmission
 /// <param name="Descending">Whether results sort descending.</param>
 /// <param name="WorkingDirectory">Optional working-directory filter.</param>
 /// <param name="Limit">Maximum result count.</param>
+/// <param name="OnlyThreadId">Optional session filter applied before manifest reads.</param>
 internal sealed record CodexThreadListQuery(
     string? SearchTerm,
     string ArchiveFilter,
     string SortKey,
     bool Descending,
     string? WorkingDirectory,
-    int Limit);
+    int Limit,
+    string? OnlyThreadId = null);

@@ -41,7 +41,18 @@ internal sealed record TelegramInputTextPart(
     string Text,
     string Source,
     int? SourceMessageId,
-    DateTimeOffset CapturedAt);
+    DateTimeOffset CapturedAt,
+    int? PreviewStart = null)
+{
+    // The runtime receives the complete reply. The card shows only the operator's contribution.
+    [JsonIgnore]
+    public string PreviewText => PreviewStart switch
+    {
+        null => Text.StartsWith("Telegram reply context:", StringComparison.Ordinal) ? string.Empty : Text,
+        int start when start >= 0 && start < Text.Length && !char.IsLowSurrogate(Text[start]) => Text[start..],
+        _ => string.Empty,
+    };
+}
 
 /// <summary>
 /// Captured Telegram input waiting for an explicit dispatch action.
@@ -73,6 +84,9 @@ internal sealed record TelegramInputBundle
     public DateTimeOffset CreatedAt { get; init; }
 
     public DateTimeOffset UpdatedAt { get; init; }
+
+    // After an uncertain send or partial steer, require a deliberate action on the remaining draft.
+    public bool ManualDispatchOnly { get; init; }
 
     public DateTimeOffset? ExpiresAt { get; init; }
 
@@ -233,7 +247,8 @@ internal interface ITelegramInputBundleStore
         long ownerUserId,
         TelegramConversationScope conversation,
         TelegramInputBundleIntent intent,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        DateTimeOffset? expectedRevision = null);
 
     Task<TelegramInputBundle?> TryReopenSubmittedBundleAsync(
         string bundleId,
@@ -308,7 +323,8 @@ internal sealed record TelegramInputBundleAppendRequest(
     IReadOnlyList<TelegramAttachmentDescriptor>? Attachments,
     int? SourceMessageId,
     string TraceId,
-    IReadOnlyList<int>? SourceMessageIds = null);
+    IReadOnlyList<int>? SourceMessageIds = null,
+    int? PreviewStart = null);
 
 internal sealed record TelegramInputBundleUpdate(
     string? SessionId = null,
@@ -555,7 +571,7 @@ internal sealed class TelegramInputBundleStore : ITelegramInputBundleStore
             List<TelegramInputTextPart> textParts = [.. bundle.TextParts];
             if (!string.IsNullOrWhiteSpace(request.Text))
             {
-                textParts.Add(new TelegramInputTextPart(request.Text.Trim(), request.TextSource, request.SourceMessageId, now));
+                textParts.Add(new TelegramInputTextPart(request.Text.Trim(), request.TextSource, request.SourceMessageId, now, request.PreviewStart));
             }
 
             List<TelegramAttachmentDescriptor> attachments = [.. bundle.Attachments];
@@ -731,13 +747,14 @@ internal sealed class TelegramInputBundleStore : ITelegramInputBundleStore
         long ownerUserId,
         TelegramConversationScope conversation,
         TelegramInputBundleIntent intent,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DateTimeOffset? expectedRevision = null)
         => UpdateOwnedAsync(bundleId, ownerUserId, conversation, bundle => bundle with
         {
             Intent = intent,
             Status = TelegramInputBundleStatus.Submitted,
             UpdatedAt = _timeProvider.GetUtcNow(),
-        }, cancellationToken);
+        }, cancellationToken, expectedRevision: expectedRevision);
 
     public Task<TelegramInputBundle?> TryReopenSubmittedBundleAsync(
         string bundleId,
@@ -749,6 +766,7 @@ internal sealed class TelegramInputBundleStore : ITelegramInputBundleStore
             bundle => bundle with
             {
                 Status = TelegramInputBundleStatus.Capturing,
+                ManualDispatchOnly = true,
                 UpdatedAt = _timeProvider.GetUtcNow(),
             },
             cancellationToken,
@@ -766,6 +784,7 @@ internal sealed class TelegramInputBundleStore : ITelegramInputBundleStore
             bundle => bundle with
             {
                 Status = TelegramInputBundleStatus.Capturing,
+                ManualDispatchOnly = true,
                 UpdatedAt = _timeProvider.GetUtcNow(),
             },
             cancellationToken,
@@ -802,7 +821,7 @@ internal sealed class TelegramInputBundleStore : ITelegramInputBundleStore
         => UpdateOwnedAsync(bundleId, ownerUserId, bundle => bundle with
         {
             StatusMessageId = messageId,
-        }, cancellationToken);
+        }, cancellationToken, static status => status is TelegramInputBundleStatus.Capturing or TelegramInputBundleStatus.Submitted);
 
     public Task<TelegramInputBundle?> TrySetStatusCardMessageIdAsync(
         string bundleId,
@@ -813,7 +832,7 @@ internal sealed class TelegramInputBundleStore : ITelegramInputBundleStore
         => UpdateOwnedAsync(bundleId, ownerUserId, conversation, bundle => bundle with
         {
             StatusMessageId = messageId,
-        }, cancellationToken);
+        }, cancellationToken, static status => status is TelegramInputBundleStatus.Capturing or TelegramInputBundleStatus.Submitted);
 
     public Task<TelegramInputBundle?> TryClearAsync(
         string bundleId,
@@ -827,6 +846,7 @@ internal sealed class TelegramInputBundleStore : ITelegramInputBundleStore
                 TextParts = [],
                 Attachments = [],
                 SourceMessageIds = [],
+                ManualDispatchOnly = false,
                 UpdatedAt = _timeProvider.GetUtcNow(),
             };
         }, cancellationToken);
@@ -844,6 +864,7 @@ internal sealed class TelegramInputBundleStore : ITelegramInputBundleStore
                 TextParts = [],
                 Attachments = [],
                 SourceMessageIds = [],
+                ManualDispatchOnly = false,
                 UpdatedAt = _timeProvider.GetUtcNow(),
             };
         }, cancellationToken);
@@ -913,7 +934,8 @@ internal sealed class TelegramInputBundleStore : ITelegramInputBundleStore
         TelegramConversationScope? conversation,
         Func<TelegramInputBundle, TelegramInputBundle> updater,
         CancellationToken cancellationToken,
-        Func<TelegramInputBundleStatus, bool>? canUpdate = null)
+        Func<TelegramInputBundleStatus, bool>? canUpdate = null,
+        DateTimeOffset? expectedRevision = null)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -935,7 +957,7 @@ internal sealed class TelegramInputBundleStore : ITelegramInputBundleStore
 
             TelegramInputBundle bundle = state.Bundles[index];
             bool allowed = canUpdate?.Invoke(bundle.Status) ?? IsActive(bundle.Status);
-            if (!allowed)
+            if (!allowed || (expectedRevision.HasValue && expectedRevision != bundle.UpdatedAt))
             {
                 if (expired)
                 {

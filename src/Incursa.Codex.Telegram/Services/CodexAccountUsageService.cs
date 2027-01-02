@@ -15,6 +15,8 @@ internal interface ICodexAccountUsageService
     /// <param name="cancellationToken">Cancellation token for the app-server query.</param>
     /// <returns>Current Codex rate-limit usage.</returns>
     Task<CodexAccountUsageVm> GetUsageAsync(CancellationToken cancellationToken);
+
+    CodexAccountUsageVm? LastReading => null;
 }
 
 /// <summary>
@@ -25,6 +27,11 @@ internal sealed class CodexAccountUsageService : ICodexAccountUsageService
     private readonly CodexClientOptions _options;
     private readonly TimeProvider _timeProvider;
     private readonly CodexAccountUsageHistoryStore? _historyStore;
+    private readonly Lock _gate = new();
+    private Task<CodexAccountUsageVm>? _sample;
+    private CodexAccountUsageVm? _lastReading;
+    public CodexAccountUsageVm? LastReading => Volatile.Read(ref _lastReading);
+    private readonly Func<CancellationToken, Task<CodexAccountRateLimitsResult>> _readLimits;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CodexAccountUsageService"/> class.
@@ -40,14 +47,46 @@ internal sealed class CodexAccountUsageService : ICodexAccountUsageService
         _options = options.Value;
         _timeProvider = timeProvider;
         _historyStore = historyStore;
+        _readLimits = ReadLimitsAsync;
+    }
+
+    internal CodexAccountUsageService(Func<CancellationToken, Task<CodexAccountRateLimitsResult>> readLimits)
+        : this(Microsoft.Extensions.Options.Options.Create(new CodexClientOptions()), TimeProvider.System)
+        => _readLimits = readLimits;
+
+    private async Task<CodexAccountRateLimitsResult> ReadLimitsAsync(CancellationToken token)
+    {
+        await using CodexClient client = new(_options);
+        return await client.GetAccountRateLimitsAsync(token).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
-    public async Task<CodexAccountUsageVm> GetUsageAsync(CancellationToken cancellationToken)
+    public Task<CodexAccountUsageVm> GetUsageAsync(CancellationToken cancellationToken)
     {
-        await using CodexClient client = new(_options);
-        CodexAccountRateLimitsResult result = await client.GetAccountRateLimitsAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            // A short control-reply timeout must not cancel the shared sampler.
+            if (_sample is null || _sample.IsFaulted || _sample.IsCanceled
+                || (_sample.IsCompletedSuccessfully && (_sample.Result.RateLimits.Count == 0
+                    || _timeProvider.GetUtcNow() - _sample.Result.RetrievedAtUtc >= TimeSpan.FromSeconds(30))))
+            {
+                _sample = SampleAsync();
+                _ = _sample.ContinueWith(static task => _ = task.Exception,
+                    CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            }
+
+            return _sample.WaitAsync(cancellationToken);
+        }
+    }
+
+    private async Task<CodexAccountUsageVm> SampleAsync()
+    {
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(12));
+        CancellationToken cancellationToken = timeout.Token;
+        CodexAccountRateLimitsResult result = await _readLimits(cancellationToken).ConfigureAwait(false);
         CodexAccountUsageVm usage = ToUsageVm(result, _timeProvider.GetUtcNow());
+        Volatile.Write(ref _lastReading, usage);
         if (_historyStore is null)
         {
             return usage;

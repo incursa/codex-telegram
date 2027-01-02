@@ -7,6 +7,39 @@ namespace Incursa.Codex.Telegram.Tests;
 public sealed class TelegramBotStateStoreTests
 {
     [Fact]
+    public async Task RestartHoldsAnUnconfirmedSendUntilItsOwnerResolvesThatAttempt()
+    {
+        using TemporaryDirectory temp = TemporaryDirectory.Create();
+        TelegramConversationScope scope = new(123, 4);
+        var prompt = new TelegramQueuedPrompt("q1", 123, 123, "s1", "work", "draft", DateTimeOffset.UtcNow, 4);
+        string id;
+        using (var first = CreateStore(temp.Path))
+        {
+            await first.EnqueueQueuedPromptAsync(prompt, default);
+            await first.EnqueueQueuedPromptAsync(prompt with { Id = "q2" }, default);
+            var sending = await first.ClaimPromptAsync("q1", 123, scope, default);
+            await first.SetQueuePausedAsync(scope, true, default);
+            id = Assert.IsType<string>(sending?.DispatchId);
+            Assert.False(await first.ResolveDispatchAsync(id, 123, scope, true, default));
+            Assert.Null(await first.TryRemoveQueuedPromptAsync("q1", 123, scope, default));
+        }
+
+        using var restarted = CreateStore(temp.Path);
+        Assert.True(await restarted.IsQueuePausedAsync(scope, default));
+        await restarted.SetQueuePausedAsync(scope, false, default);
+        Assert.Null(await restarted.ClaimPromptAsync("q2", 123, scope, default));
+        Assert.Null(await restarted.DequeueQueuedPromptAsync(default));
+        Assert.False(await restarted.ResolveDispatchAsync(id, 456, scope, true, default));
+        Assert.False(await restarted.ResolveDispatchAsync(id, 123, new(123, 5), true, default));
+        Assert.True(await restarted.ResolveDispatchAsync(id, 123, scope, true, default));
+        var retry = Assert.IsType<TelegramQueuedPrompt>(await restarted.ClaimPromptAsync("q1", 123, scope, default));
+        await restarted.FinishPromptAsync(retry, DispatchOutcome.Unknown);
+        Assert.False(await restarted.ResolveDispatchAsync(id, 123, scope, false, default));
+        Assert.True(await restarted.ResolveDispatchAsync(retry.DispatchId!, 123, scope, false, default));
+        Assert.Equal("q2", (await restarted.DequeueQueuedPromptAsync(default))?.Id);
+    }
+
+    [Fact]
     public async Task UpdateReceiptsPersistCompletionAndRejectReplays()
     {
         using TemporaryDirectory temp = TemporaryDirectory.Create();

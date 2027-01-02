@@ -34,6 +34,13 @@ if (commandLine.ShowHelp)
     return;
 }
 
+if (commandLine.DeviceLogin && !RuntimeProbe.InteractiveTerminal)
+{
+    Console.Error.WriteLine("Device sign-in requires an interactive private terminal without redirection.");
+    Environment.ExitCode = 2;
+    return;
+}
+
 string localSettingsPath = commandLine.ConfigPath is null
     ? LocalSettingsStore.ResolveDefaultPath()
     : Path.GetFullPath(commandLine.ConfigPath);
@@ -117,6 +124,7 @@ builder.Services.PostConfigure<CodexClientOptions>(options =>
         options.BackendSelection = CodexBackendSelection.AppServer;
     }
 
+    options.Environment = RuntimeProbe.ChildEnvironment(options.Environment);
     options.ClientName = DefaultIfWhiteSpace(options.ClientName, "Incursa.Codex.Telegram");
     options.ClientTitle = DefaultIfWhiteSpace(options.ClientTitle, "Incursa Codex Telegram");
     options.ClientVersion = DefaultIfWhiteSpace(builder.Configuration["Codex:ClientVersion"], typeof(Program).Assembly.GetName().Version?.ToString());
@@ -422,6 +430,23 @@ builder.Services.AddSingleton<TelegramMessageChunker>();
 builder.Services.AddSingleton<ITelegramBotStateStore, TelegramBotStateStore>();
 builder.Services.AddSingleton<ICodexSessionManager, CodexGatewaySessionManager>();
 builder.Services.AddSingleton<ITelegramQueuedPromptProcessor, TelegramQueuedPromptProcessor>();
+builder.Services.AddHttpClient<IRuntimeDistribution, RuntimeDistribution>(client =>
+{
+    client.Timeout = TimeSpan.FromMinutes(4);
+    client.MaxResponseContentBufferSize = 1024 * 1024;
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddSingleton(sp =>
+{
+    var options = sp.GetRequiredService<IOptions<CodexClientOptions>>().Value;
+    string dataRoot = sp.GetRequiredService<IOptions<CodexTelegramOptions>>().Value.Workspace.DataRoot!;
+    var setup = new RuntimeSetup(dataRoot, options.CodexPathOverride,
+        sp.GetRequiredService<IRuntimeDistribution>(), new RuntimeProbe(options.Environment));
+    options.CodexPathOverride = setup.Executable ?? options.CodexPathOverride;
+    return setup;
+});
+builder.Services.AddSingleton<RuntimeOperationQueue>();
+builder.Services.AddHostedService<RuntimeMaintenance>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<RuntimeOperationQueue>());
 builder.Services.AddSingleton<TelegramCodexBotCommandHandler>();
 builder.Services.AddSingleton<ITelegramCodexBotUpdateHandler>(sp => sp.GetRequiredService<TelegramCodexBotCommandHandler>());
 builder.Services.AddHostedService<CodexWarmupHostedService>();
@@ -439,6 +464,8 @@ try
 {
     app = builder.Build();
     _ = app.Services.GetRequiredService<IOptions<CodexTelegramOptions>>().Value;
+    // Pin the selected executable before the first SDK client is constructed.
+    _ = app.Services.GetRequiredService<RuntimeSetup>();
 }
 catch (OptionsValidationException exception)
 {
@@ -453,6 +480,17 @@ catch (InvalidOperationException exception)
     // unattended service/container startup actionable and non-interactive.
     Console.Error.WriteLine($"Codex Telegram configuration could not be loaded: {exception.Message}");
     Environment.ExitCode = 2;
+    return;
+}
+
+if (commandLine.DeviceLogin)
+{
+    await using (app)
+    {
+        var result = await app.Services.GetRequiredService<RuntimeSetup>().SignInAtTerminalAsync(CancellationToken.None);
+        Console.WriteLine(result.Message);
+        Environment.ExitCode = result.Ready ? 0 : 1;
+    }
     return;
 }
 
@@ -573,12 +611,15 @@ internal sealed record ApplicationCommandLine(
     bool ShowHelp,
     string[] ConfigurationArgs)
 {
+    public bool DeviceLogin { get; init; }
+
     public string? ConfigPath { get; init; }
 
     public string? ConfigurationPath => ConfigPath;
 
     public static ApplicationCommandLine Parse(string[] args)
     {
+        bool deviceLogin = false;
         bool runDirectly = false;
         bool showMenu = false;
         bool showHelp = false;
@@ -588,6 +629,12 @@ internal sealed record ApplicationCommandLine(
         for (int index = 0; index < args.Length; index++)
         {
             string arg = args[index];
+            if (Is(arg, "--device-login"))
+            {
+                deviceLogin = true;
+                continue;
+            }
+
             if (Is(arg, "--run"))
             {
                 runDirectly = true;
@@ -632,9 +679,14 @@ internal sealed record ApplicationCommandLine(
             configurationArgs.Add(arg);
         }
 
-        return new ApplicationCommandLine(runDirectly, showMenu, showHelp, configurationArgs.ToArray())
+        if (deviceLogin && (showMenu || runDirectly))
+        {
+            throw new ArgumentException("Use --device-login separately from --menu and --run.");
+        }
+        return new ApplicationCommandLine(runDirectly || deviceLogin, showMenu, showHelp, configurationArgs.ToArray())
         {
             ConfigPath = configPath,
+            DeviceLogin = deviceLogin,
         };
     }
 

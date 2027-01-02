@@ -33,16 +33,16 @@ Record the date, operator, OS, published asset or commit SHA, Codex CLI version,
 12. Send `/tail`, `/status`, `/usage`, `/model`, `/thinking`, `/plan`, and `/goal` and confirm each command is understandable without stale or truncated buttons; `/status`, `/model`, and `/thinking` should include compact rate limits when available.
 13. Send `/plan <request>` and confirm the bot starts the Plan mode flow; if Codex asks a follow-up question, answer it with `/answer <answer>` and confirm the conversation resumes cleanly.
 14. Send `/status` during and after a turn and confirm the card distinguishes Codex work from Telegram delivery drain.
-15. After a completed prompt, confirm Telegram appends a standalone `~~ fin ~~` marker rather than a bare `Turn completed` message, `/status` shows the last turn closeout, and `/tail` includes useful recent session events when available.
+15. After a completed prompt, confirm the answer appears once without extra headers or an end marker. Check the latest result with `/status` and recent activity with `/tail`.
 16. Send `/output mode` and confirm `Compact` is the default unless local configuration intentionally changed it.
-17. Send `/output mode final`, run a short prompt, and confirm progress/update chatter is suppressed while final output and `~~ fin ~~` are still durable messages.
+17. In private chat, note the current reasoning effort. Choose **Final only** and start a text request with `/send`. Check for typing, one complete answer, no working card, no reminders and no completion notice. Confirm the reasoning effort stays the same. Check `/live` keeps the current style. Try a question or a failure and confirm it still arrives. Select **Text input** then **Send directly** and repeat with plain text when idle. Verify a follow-up during work still opens a draft. Reset both preferences separately.
 18. Send `/output mode verbose`, run a short prompt, and confirm update messages are visible as durable Telegram messages.
-19. Send `/output mode live`, run a short prompt, and confirm updates edit one live turn card while the final answer is delivered as normal Telegram messages.
+19. Send `/output mode live`, run a prompt and confirm updates edit one card. Check that **Updates** and **Controls** open separate messages without replacing the card. The full answer should arrive separately.
 20. Send `/output mode balanced`, run a short prompt with at least one tool or lifecycle transition, and confirm concise milestones are durable while routine work is represented by sparse still-working pulses and final output remains durable.
 21. Send `/output mode milestones`, confirm it reports/uses `Balanced`, then send `/output mode reset` and confirm the configured presentation mode is restored.
-22. Use the `Output Mode`, `Show Updates`, `Show Full Turn`, `Final`, `Trace`, and `Diagnostics` buttons from session/live cards when available; slash commands should be fallbacks.
+22. From a live card, open **Updates** then **Full turn** and **Final**. Verify the live card still updates. Open **Controls** and **More** to check **Reply style** and **Diagnostics**.
 23. Send `/turn updates`, `/turn full`, and `/turn final` after a prompt and confirm retained operational history is available without enabling full debug capture.
-24. Delete the live turn card during a run and confirm the next live-card update creates a replacement card without blocking final output delivery.
+24. During a long private turn with live cards enabled, open **Controls** and **Updates**. After 10 to 15 seconds check for a new card below both messages. Check the earlier card has no buttons and points down. Repeat within a minute and verify no automatic duplicate. Try `/live` or **Session** then **Live here**. Confirm only the newest card updates and the answer arrives once. Repeat with `TelegramOutput:KeepLiveCardRecent` disabled and confirm only manual moves work.
 25. Send `/stop` and confirm pending queued messages for the session are cleared.
 
 The following are proposed checks, not recorded results. Configure `TelegramOutput:TextFormat=SafeMarkdownV2`, restart the process, and run a prompt that produces a heading, emphasis, an HTTPS link, a list, and code. Confirm the rendering is readable, unsupported/malformed markup is literal, and long output remains deliverable. Repeat with `PlainText` and confirm the source text remains literal. Record any result as `Telegram-live` only when observed in the intended private chat; local formatter tests remain `synthetic`.
@@ -79,7 +79,7 @@ The following are proposed checks, not recorded results. Configure `TelegramOutp
 5. Send or simulate audio longer than `TelegramBot:MaxAudioDurationSeconds` and confirm the bot rejects it before download/transcription.
 6. With a test HTTP handler that remains open, set `OpenAI:RequestTimeoutSeconds` to a short test value and confirm the bot reports a transcription timeout; with the default settings, a request is allowed up to 15 minutes instead of the default 100-second `HttpClient` ceiling.
 7. Send an image attachment with a prompt while the bundle is open and confirm the existing bundle card is edited in place rather than a separate Codex turn being started.
-8. Tap `Steer current turn` and confirm Codex receives the transcript/text plus image input items.
+8. Tap `Steer now` and confirm Codex receives the transcript/text plus image input items.
 9. Repeat with `Queue next` and confirm attachment files are copied under the configured data root before the queued bundle is persisted.
 10. Tap `Clear` on a bundle with text and attachments and confirm the card remains open, content count resets, and durable attachment copies are removed.
 11. Tap `Cancel` on a bundle with attachments and confirm the durable attachment files are deleted.
@@ -94,7 +94,7 @@ The following are proposed checks, not recorded results. Configure `TelegramOutp
 ## Queueing And Long Output
 
 1. Send a prompt that produces a long response and confirm the Telegram chunks arrive in order.
-2. While a turn is active, send another prompt and confirm the bot shows an input bundle card with Steer current turn and Queue next choices.
+2. While a turn is active, send another prompt and confirm the bot shows an input bundle card with Steer now and Queue next choices.
 3. In two topics, trigger overlapping long responses and confirm one topic does not starve the other.
 4. Send `/queue` during the active turn and confirm queued prompts appear in FIFO order with Send now, Edit, and Delete buttons.
 5. Edit one queued prompt with `/queue edit <id> <new text>` and confirm the queued preview updates.

@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Text;
 using Incursa.Codex.Telegram.Models;
 using Incursa.Codex.Telegram.Options;
-using Telegram.Bot.Types;
 using Telegram.Bot.Exceptions;
 
 namespace Incursa.Codex.Telegram.Configuration;
@@ -79,7 +78,7 @@ internal static class InteractiveBootstrapMenu
         await PromptForOptionalTelegramProfileSetupAsync(
             telegramToken,
             store.GetSnapshot().Mode,
-            store.GetSnapshot().RepositoryDisplayLabel,
+            tokenResult.Identity,
             telegramSetupClient,
             cancellationToken).ConfigureAwait(false);
         if (!SaveSettings(store))
@@ -92,6 +91,7 @@ internal static class InteractiveBootstrapMenu
         Console.WriteLine();
         CodexModelCatalog codexCatalog = await CodexModelDiscovery.DiscoverAsync(store.GetSnapshot(), cancellationToken).ConfigureAwait(false);
         WriteReadinessSummary(store, tokenResult.Identity, codexCatalog);
+        Console.WriteLine("You can start the bot without a CLI. Send /runtime in your private chat for setup and sign-in.");
         Console.WriteLine();
         Console.WriteLine("First-time setup is saved. The normal setup menu will open next so you can review or start the bot.");
         Pause();
@@ -174,6 +174,7 @@ internal static class InteractiveBootstrapMenu
         Console.WriteLine("Usage:");
         Console.WriteLine("  Incursa.Codex.Telegram            Open the bootstrap/admin menu.");
         Console.WriteLine("  Incursa.Codex.Telegram --run      Start directly with no console logging.");
+        Console.WriteLine("  Incursa.Codex.Telegram --device-login   Sign in using a private terminal without starting the bot.");
         Console.WriteLine("  Incursa.Codex.Telegram --menu     Force the bootstrap/admin menu.");
         Console.WriteLine("  Incursa.Codex.Telegram --help     Show this help.");
         Console.WriteLine();
@@ -502,19 +503,23 @@ internal static class InteractiveBootstrapMenu
         Console.WriteLine();
         Console.WriteLine("Telegram Bot Token");
         Console.WriteLine();
-        Console.WriteLine("If you do not have a token yet:");
-        Console.WriteLine("1. Open Telegram and chat with @BotFather.");
-        Console.WriteLine("2. Send /newbot.");
-        Console.WriteLine("3. Choose the bot display name and a username ending in bot.");
-        Console.WriteLine("4. Copy the token BotFather returns.");
+        Console.WriteLine("Need a bot? Open https://t.me/BotFather and send /newbot.");
+        Console.WriteLine("Choose a name and a username ending in bot. Paste the token only here.");
+        Console.WriteLine("This wizard can set up the commands, profile and privacy after pairing.");
         Console.WriteLine();
 
         while (true)
         {
-            string? input = ReadSecret("Paste Telegram bot token (!quit cancels): ");
+            string? input = ReadSecret("Paste Telegram bot token (!env uses TELEGRAM_BOT_TOKEN without saving it, !quit cancels): ");
             if (input is null || IsQuit(input))
             {
                 return null;
+            }
+
+            bool fromEnvironment = input.Equals("!env", StringComparison.OrdinalIgnoreCase);
+            if (fromEnvironment)
+            {
+                input = Environment.GetEnvironmentVariable("TELEGRAM_BOT_TOKEN") ?? string.Empty;
             }
 
             if (!TelegramBotToken.TryNormalize(input, out string token, out string tokenError))
@@ -527,21 +532,27 @@ internal static class InteractiveBootstrapMenu
             try
             {
                 TelegramBotIdentity bot = await telegramSetupClient.ValidateBotTokenAsync(token, cancellationToken).ConfigureAwait(false);
-                store.SetTelegramToken(token);
+                if (!fromEnvironment)
+                {
+                    store.SetTelegramToken(token);
+                }
                 store.SetTelegramEnabled(true);
                 SaveSettings(store);
-                Console.WriteLine($"Validated @{bot.Username ?? bot.Id.ToString(CultureInfo.InvariantCulture)} ({bot.DisplayName}).");
-                WriteBotFatherHint(bot);
+                Console.WriteLine($"Connected to @{bot.Username ?? bot.Id.ToString(CultureInfo.InvariantCulture)}.");
+                if (!string.IsNullOrEmpty(bot.Username))
+                {
+                    Console.WriteLine($"Open https://t.me/{bot.Username} to pair in private.");
+                }
                 return new TelegramTokenPromptResult(token, bot);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
-            catch (Exception exception) when (exception is RequestException or HttpRequestException or ArgumentException or InvalidOperationException)
+            catch (Exception exception) when (exception is RequestException or HttpRequestException or ArgumentException or InvalidOperationException or OperationCanceledException)
             {
-                Console.WriteLine($"Telegram could not validate that token: {SanitizeTelegramError(exception.Message, token)}");
-                if (Confirm("Save this token anyway?"))
+                Console.WriteLine($"Telegram could not validate the token. {DescribeSetupError(exception)}");
+                if (!fromEnvironment && Confirm("Save this token anyway?"))
                 {
                     store.SetTelegramToken(token);
                     store.SetTelegramEnabled(true);
@@ -564,8 +575,8 @@ internal static class InteractiveBootstrapMenu
         Console.WriteLine();
         Console.WriteLine("Admin User ID");
         Console.WriteLine();
-        Console.WriteLine("BotFather cannot tell you your personal Telegram user ID, and most Telegram clients do not show it directly.");
-        Console.WriteLine("The easiest setup path is to send one private message containing a terminal challenge to your new bot while this wizard waits.");
+        Console.WriteLine("Send a one-time code in private to pair your Telegram account.");
+        Console.WriteLine("You'll confirm your user ID here before it's saved.");
         Console.WriteLine();
 
         if (Confirm("Capture your user ID automatically now?"))
@@ -598,9 +609,9 @@ internal static class InteractiveBootstrapMenu
             {
                 throw;
             }
-            catch (Exception exception) when (exception is RequestException or HttpRequestException or ArgumentException or InvalidOperationException)
+            catch (Exception exception) when (exception is RequestException or HttpRequestException or ArgumentException or InvalidOperationException or OperationCanceledException)
             {
-                Console.WriteLine($"Could not capture the user ID automatically: {SanitizeTelegramError(exception.Message, telegramToken)}");
+                Console.WriteLine($"Could not pair this account. {DescribeSetupError(exception)}");
             }
         }
 
@@ -777,104 +788,122 @@ internal static class InteractiveBootstrapMenu
     private static async Task PromptForOptionalTelegramProfileSetupAsync(
         string telegramToken,
         CodexTelegramMode mode,
-        string? repositoryDisplayLabel,
+        TelegramBotIdentity? bot,
         ITelegramSetupClient telegramSetupClient,
         CancellationToken cancellationToken)
     {
         Console.WriteLine();
-        Console.WriteLine("Telegram command menu and profile");
-        Console.WriteLine("The app can optionally synchronize its built-in command menu and Telegram menu button.");
-        Console.WriteLine("This is a remote Telegram change and is independent of the local settings file.");
-
-        if (telegramSetupClient is not ITelegramProfileSetupClient profileSetupClient)
+        if (bot is null || telegramSetupClient is not ITelegramProfileSetupClient profileSetupClient)
         {
-            Console.WriteLine("Optional command/profile setup is unavailable on this setup client; use BotFather manually if needed.");
+            Console.WriteLine("Telegram profile setup skipped. Verify the token in Telegram and admins, then retry.");
             return;
         }
 
-        if (!Confirm("Apply the app-owned command menu and menu button now?"))
+        Console.WriteLine($"Telegram setup for @{bot.Username ?? bot.Id.ToString(CultureInfo.InvariantCulture)}");
+        WriteBotFatherHint(bot);
+        TelegramProfileSetupOptions? options = ReadTelegramSetupChoice(mode, Console.In, Console.Out);
+        if (options is null)
         {
-            Console.WriteLine("Skipped command/profile setup. You can configure Telegram commands manually later.");
+            Console.WriteLine("No Telegram settings changed. Run Telegram setup from Telegram and admins any time.");
             return;
         }
 
-        string label = string.IsNullOrWhiteSpace(repositoryDisplayLabel) ? "your workspace" : repositoryDisplayLabel.Trim();
-        string suggestedName = mode == CodexTelegramMode.Repository
-            ? LimitTelegramProfileText($"Codex Telegram · {label}", 64)
-            : "Codex Telegram";
-        string suggestedDescription = LimitTelegramProfileText(
-            mode == CodexTelegramMode.Repository
-                ? $"A private Codex workspace assistant for {label}."
-                : "A private Codex workspace assistant for your configured projects.",
-            512);
-        string suggestedShortDescription = LimitTelegramProfileText(
-            mode == CodexTelegramMode.Repository ? $"Codex assistant for {label}" : "Codex workspace assistant",
-            120);
-        Console.WriteLine("Optional public profile text (nothing is changed unless you approve each suggestion):");
-        string? name = PromptProfileText("Display name", suggestedName, 64);
-        string? description = PromptProfileText("Description", suggestedDescription, 512);
-        string? shortDescription = PromptProfileText("Short description", suggestedShortDescription, 120);
-        string? profilePhotoPath = PromptProfilePhotoPath();
-
-        TelegramProfileSetupResult result = await new TelegramProfileSetup(profileSetupClient)
-            .ApplyAsync(
-                telegramToken,
-                new TelegramProfileSetupOptions
-                {
-                    // The mode was saved before the Telegram step, so the
-                    // picker never advertises project switching for a
-                    // repository-only bot.
-                    Commands = TelegramCommandCatalog.CreateDefaultCommands(mode),
-                    Name = name,
-                    Description = description,
-                    ShortDescription = shortDescription,
-                    ProfilePhotoPath = profilePhotoPath,
-                },
-                cancellationToken)
-            .ConfigureAwait(false);
+        Console.WriteLine("Checking Telegram and applying changes...");
+        TelegramProfileSetupResult result = await TelegramProfileSetup.ApplyAsync(
+            profileSetupClient, telegramToken, options, cancellationToken).ConfigureAwait(false);
         foreach (TelegramSetupOperationResult operation in result.Operations)
         {
-            Console.WriteLine(operation.Status switch
+            Console.WriteLine(operation.Summary);
+            if (operation.Failed && !string.IsNullOrWhiteSpace(operation.BotFatherFallback))
             {
-                TelegramSetupOperationStatus.Succeeded => $"{operation.Operation}: applied.",
-                TelegramSetupOperationStatus.Skipped => $"{operation.Operation}: skipped ({operation.FailureReason}).",
-                _ => $"{operation.Operation}: failed ({operation.FailureReason}).",
-            });
-            if (!string.IsNullOrWhiteSpace(operation.BotFatherFallback))
-            {
-                Console.WriteLine(operation.BotFatherFallback);
+                Console.WriteLine($"  {operation.BotFatherFallback}");
             }
         }
+
+        Console.WriteLine(result.HasFailures
+            ? "Retry from Telegram and admins. Existing settings are checked before each update."
+            : "Open your bot and type / to see the commands. Send /home if the list takes a while to refresh.");
     }
 
-    private static string? PromptProfileText(string label, string suggestion, int maxLength)
+    internal static TelegramProfileSetupOptions? ReadTelegramSetupChoice(CodexTelegramMode mode, TextReader input, TextWriter output)
     {
-        string input = ReadLine($"{label} [{suggestion}] (!skip leaves it unchanged): ");
-        if (IsQuit(input) || input.Equals("!skip", StringComparison.OrdinalIgnoreCase) || input.Equals("skip", StringComparison.OrdinalIgnoreCase))
+        bool cancelled = false;
+        string Ask(string prompt)
         {
-            return null;
+            if (cancelled)
+            {
+                return string.Empty;
+            }
+
+            output.Write(prompt);
+            string? answer = input.ReadLine()?.Trim();
+            cancelled = answer is null || IsQuit(answer);
+            return cancelled ? string.Empty : answer!;
         }
 
-        string value = string.IsNullOrWhiteSpace(input) ? suggestion : input.Trim();
-        if (value.Length > maxLength)
+        bool ConfirmChange(string prompt) => NormalizeChoice(Ask($"{prompt} [y/N] ")) is "y" or "yes";
+
+        string? ProfileText(string label, string suggestion, int maxLength)
         {
-            Console.WriteLine($"{label} is limited to {maxLength} characters; it was skipped. You can set it manually in BotFather.");
-            return null;
+            string text = Ask($"{label} [{suggestion}] ");
+            if (NormalizeChoice(text) is "" or "!skip" or "skip")
+            {
+                return null;
+            }
+
+            if (text.Length > maxLength)
+            {
+                output.WriteLine($"{label} exceeds {maxLength} characters. Kept the existing value.");
+                return null;
+            }
+
+            return text.Equals("!default", StringComparison.OrdinalIgnoreCase) ? suggestion : text;
         }
 
-        return value;
+        output.WriteLine("These actions replace the default commands and set the Menu button.");
+        output.WriteLine("Existing Mini App buttons and per-chat overrides stay in place.");
+        output.WriteLine();
+        output.WriteLine("1. Private setup. Disable group joins and enable group privacy.");
+        output.WriteLine("   Existing groups may stop delivering ordinary messages.");
+        output.WriteLine("   Keep the name. Fill only empty public profile fields.");
+        output.WriteLine($"   Description   {TelegramProfileSetupOptions.SuggestedDescription}");
+        output.WriteLine($"   About         {TelegramProfileSetupOptions.SuggestedAbout}");
+        output.WriteLine("   Photo         Bundled Incursa Codex Telegram logo");
+        output.WriteLine("2. Commands and Menu only. Keep the profile and group settings.");
+        output.WriteLine("3. Customize public profile and menu. Keep group settings.");
+        output.WriteLine();
+        switch (Ask("Apply to Telegram now [1/2/3, Enter skips] "))
+        {
+            case "1":
+                return TelegramProfileSetupOptions.PrivateChat(mode);
+            case "2":
+                return TelegramProfileSetupOptions.MenuOnly(mode);
+            case "3":
+                break;
+            default:
+                return null;
+        }
+
+        output.WriteLine("Leave a field blank to keep its current value. Use !default for the suggested text.");
+        output.WriteLine("Avoid private names, repository details and tokens. Type !quit to cancel.");
+        TelegramProfileSetupOptions options = TelegramProfileSetupOptions.MenuOnly(mode) with
+        {
+            Name = ProfileText("Display name", "Codex Telegram", 64),
+            Description = ProfileText("Description", TelegramProfileSetupOptions.SuggestedDescription, 512),
+            ShortDescription = ProfileText("About", TelegramProfileSetupOptions.SuggestedAbout, 120),
+            UsePackagedPhoto = ConfirmChange("Replace the photo with the bundled Incursa Codex Telegram logo?"),
+        };
+        if (!options.UsePackagedPhoto)
+        {
+            string path = Ask("Optional custom JPEG path, blank keeps the photo. ");
+            options = options with { ProfilePhotoPath = ValidateProfilePhotoPath(path, output) };
+        }
+
+        return ConfirmChange("Apply the menu and selected public profile changes to Telegram?") ? options : null;
     }
 
-    private static string? PromptProfilePhotoPath()
+    private static string? ValidateProfilePhotoPath(string input, TextWriter output)
     {
-        string packagedAvatar = Path.Combine(AppContext.BaseDirectory, "Assets", "codex-telegram-logo.png");
-        if (File.Exists(packagedAvatar)
-            && Confirm($"Use the packaged Incursa Codex Telegram avatar ({packagedAvatar})?"))
-        {
-            return packagedAvatar;
-        }
-
-        string input = ReadLine("Optional custom avatar path (.jpg/.png; !skip leaves the current avatar unchanged): ");
         if (IsQuit(input) || input.Equals("!skip", StringComparison.OrdinalIgnoreCase) || input.Equals("skip", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(input))
         {
             return null;
@@ -887,20 +916,17 @@ internal static class InteractiveBootstrapMenu
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
-            Console.WriteLine($"Avatar path is invalid ({exception.Message}); the avatar step was skipped.");
+            output.WriteLine("Invalid path. Kept the existing photo.");
             return null;
         }
         if (!File.Exists(path))
         {
-            Console.WriteLine("Avatar path does not exist; the avatar step was skipped. Upload a suitable image with /setuserpic in @BotFather later.");
+            output.WriteLine("Photo not found. Kept the existing photo.");
             return null;
         }
 
         return path;
     }
-
-    private static string LimitTelegramProfileText(string value, int maxLength)
-        => value.Length <= maxLength ? value : value[..maxLength].TrimEnd();
 
     private static bool TryNormalizeDisplayLabel(string input, out string normalized, out string error)
     {
@@ -921,10 +947,17 @@ internal static class InteractiveBootstrapMenu
         return true;
     }
 
-    private static string SanitizeTelegramError(string? message, string token)
-        => string.IsNullOrWhiteSpace(message)
-            ? "Telegram rejected the request."
-            : message.Replace(token, "[redacted]", StringComparison.Ordinal);
+    private static string DescribeSetupError(Exception exception)
+        => exception switch
+        {
+            ApiRequestException { ErrorCode: 401 } or ArgumentException => "Check the token with @BotFather.",
+            ApiRequestException { ErrorCode: 409 } => "Check for a webhook or another running copy of this bot.",
+            ApiRequestException { ErrorCode: 429 } => "Telegram is limiting requests. Wait before retrying.",
+            InvalidOperationException { InnerException: IOException } => "Stop the other local receiver before retrying.",
+            InvalidOperationException { InnerException: UnauthorizedAccessException } => "Check access to the local temporary directory.",
+            OperationCanceledException => "Telegram didn't respond in time.",
+            _ => "Check the connection to Telegram and retry.",
+        };
 
     private static bool TryValidateExistingDirectory(
         string input,
@@ -1018,7 +1051,7 @@ internal static class InteractiveBootstrapMenu
             Console.WriteLine("2. Set bot token");
             Console.WriteLine("3. Set admin user IDs");
             Console.WriteLine("4. Set allowed chat IDs");
-            Console.WriteLine("5. Reapply command menu and optional profile setup");
+            Console.WriteLine("5. Telegram setup (commands, profile and privacy)");
             Console.WriteLine("B. Back");
             Console.WriteLine();
 
@@ -1066,26 +1099,29 @@ internal static class InteractiveBootstrapMenu
 
     private static void ReapplyTelegramProfileSetup(LocalSettingsStore store)
     {
-        string? token = store.GetTelegramTokenForSetup();
+        string? token = store.GetTelegramTokenForSetup() ?? Environment.GetEnvironmentVariable("TELEGRAM_BOT_TOKEN");
         if (string.IsNullOrWhiteSpace(token))
         {
-            Console.WriteLine("A Telegram bot token must be saved before command/profile setup can be reapplied.");
+            Console.WriteLine("Set a token locally or provide TELEGRAM_BOT_TOKEN before running Telegram setup.");
             Pause();
             return;
         }
 
         try
         {
+            TelegramSetupClient client = new();
+            using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+            TelegramBotIdentity bot = client.ValidateBotTokenAsync(token, timeout.Token).GetAwaiter().GetResult();
             PromptForOptionalTelegramProfileSetupAsync(
                 token,
                 store.GetSnapshot().Mode,
-                store.GetSnapshot().RepositoryDisplayLabel,
-                new TelegramSetupClient(),
+                bot,
+                client,
                 CancellationToken.None).GetAwaiter().GetResult();
         }
-        catch (Exception exception) when (exception is RequestException or HttpRequestException or ArgumentException or InvalidOperationException)
+        catch (Exception exception) when (exception is RequestException or HttpRequestException or ArgumentException or InvalidOperationException or OperationCanceledException)
         {
-            Console.WriteLine($"Telegram command/profile repair failed: {SanitizeTelegramError(exception.Message, token)}");
+            Console.WriteLine($"Could not verify the bot. {DescribeSetupError(exception)}");
         }
 
         Pause();
@@ -1185,7 +1221,7 @@ internal static class InteractiveBootstrapMenu
             LocalSettingsSnapshot snapshot = store.GetSnapshot();
             Console.WriteLine("Codex Runtime");
             Console.WriteLine();
-            Console.WriteLine($"Codex executable: {FormatValue(ResolveCodexExecutablePath(snapshot), "PATH")}");
+            Console.WriteLine($"Codex executable: {FormatValue(CodexModelDiscovery.ResolveCodexExecutablePath(snapshot), "PATH")}");
             Console.WriteLine($"Initialize on start: {FormatEnabled(snapshot.InitializeOnStart)}");
             Console.WriteLine($"Model: {FormatModelValue(snapshot.CodexModel, modelCatalog.Models, "Codex default")}");
             Console.WriteLine($"Thinking: {FormatValue(snapshot.ReasoningEffort, "Codex default")}");
@@ -1340,7 +1376,7 @@ internal static class InteractiveBootstrapMenu
             (string.IsNullOrWhiteSpace(snapshot.RepositoryRoot) ? string.Empty : $" ({snapshot.RepositoryRoot})"));
         Console.WriteLine($"Telegram polling: {FormatEnabled(snapshot.TelegramEnabled)}, token {FormatConfigured(snapshot.TelegramTokenConfigured)}, admins {snapshot.AllowedUserIds.Count}, chats {snapshot.AllowedChatIds.Count}");
         Console.WriteLine($"OpenAI: key {FormatConfigured(snapshot.OpenAiApiKeyConfigured)}, model {FormatValue(snapshot.OpenAiModel, "whisper-1")}");
-        Console.WriteLine($"Codex: executable {FormatValue(ResolveCodexExecutablePath(snapshot), "PATH")}, model {FormatModelValue(snapshot.CodexModel, modelCatalog.Models, "Codex default")}, thinking {FormatValue(snapshot.ReasoningEffort, "Codex default")}, plan thinking {FormatValue(snapshot.PlanModeReasoningEffort, "Codex default")}");
+        Console.WriteLine($"Codex: executable {FormatValue(CodexModelDiscovery.ResolveCodexExecutablePath(snapshot), "PATH")}, model {FormatModelValue(snapshot.CodexModel, modelCatalog.Models, "Codex default")}, thinking {FormatValue(snapshot.ReasoningEffort, "Codex default")}, plan thinking {FormatValue(snapshot.PlanModeReasoningEffort, "Codex default")}");
         Console.WriteLine($"Codex model catalog: {DescribeModelCatalog(modelCatalog)}");
         Console.WriteLine("Readiness checks:");
         foreach (BootstrapReadinessCheck check in BuildReadinessChecks(snapshot, null, modelCatalog))
@@ -1731,7 +1767,7 @@ internal static class InteractiveBootstrapMenu
         Console.WriteLine($"Settings: {store.FilePath}");
         Console.WriteLine($"Telegram: {FormatEnabled(snapshot.TelegramEnabled)}, token {FormatConfigured(snapshot.TelegramTokenConfigured)}, admins {snapshot.AllowedUserIds.Count}, chats {snapshot.AllowedChatIds.Count}");
         Console.WriteLine($"OpenAI: key {FormatConfigured(snapshot.OpenAiApiKeyConfigured)}, model {FormatValue(snapshot.OpenAiModel, "whisper-1")}");
-        Console.WriteLine($"Codex: executable {FormatValue(ResolveCodexExecutablePath(snapshot), "PATH")}, model {FormatModelValue(snapshot.CodexModel, modelCatalog.Models, "Codex default")}, sandbox {FormatValue(snapshot.Sandbox, "workspace-write")}, approval {FormatValue(snapshot.ApprovalMode, "on-request")}");
+        Console.WriteLine($"Codex: executable {FormatValue(CodexModelDiscovery.ResolveCodexExecutablePath(snapshot), "PATH")}, model {FormatModelValue(snapshot.CodexModel, modelCatalog.Models, "Codex default")}, sandbox {FormatValue(snapshot.Sandbox, "workspace-write")}, approval {FormatValue(snapshot.ApprovalMode, "on-request")}");
         Console.WriteLine($"Codex catalog: {DescribeModelCatalog(modelCatalog)}");
         Console.WriteLine($"Local state: {FormatValue(snapshot.DataRoot, GetDefaultDataRoot())}");
         Console.WriteLine($"Workspace mode: {DescribeWorkspaceMode(snapshot.Mode)}");
@@ -1780,7 +1816,7 @@ internal static class InteractiveBootstrapMenu
         List<BootstrapReadinessCheck> checks =
         [
             new("Telegram bot identity", botIdentity is not null, botIdentity is null
-                ? snapshot.TelegramTokenConfigured ? "token is saved but was not validated in this run" : "bot token is missing"
+                ? snapshot.TelegramTokenConfigured ? "token is configured but was not validated in this run" : "bot token is missing"
                 : $"@{botIdentity.Username ?? botIdentity.Id.ToString(CultureInfo.InvariantCulture)} ({botIdentity.DisplayName})"),
             new("Telegram admin allowlist", snapshot.AllowedUserIds.Count > 0, snapshot.AllowedUserIds.Count > 0
                 ? $"{snapshot.AllowedUserIds.Count} admin user ID(s) configured"
@@ -1937,13 +1973,6 @@ internal static class InteractiveBootstrapMenu
 
         return new string(buffer[..index]);
     }
-
-    private static string? ResolveCodexExecutablePath(LocalSettingsSnapshot snapshot)
-        => !string.IsNullOrWhiteSpace(snapshot.CodexPathOverride)
-            ? snapshot.CodexPathOverride
-            : !string.IsNullOrWhiteSpace(snapshot.TelegramBotCodexExecutablePath)
-                ? snapshot.TelegramBotCodexExecutablePath
-                : Environment.GetEnvironmentVariable("CODEX_PATH");
 
     private static void SetSecret(
         string label,
@@ -2306,15 +2335,9 @@ internal static class InteractiveBootstrapMenu
 
     private static void WriteBotFatherHint(TelegramBotIdentity bot)
     {
-        if (bot.CanJoinGroups is false)
-        {
-            Console.WriteLine("BotFather currently reports group joins disabled, which is fine for private-chat setup.");
-        }
-
-        if (bot.CanReadAllGroupMessages is false)
-        {
-            Console.WriteLine("BotFather privacy mode appears enabled, which is recommended unless you intentionally want ordinary group text.");
-        }
+        string joins = bot.CanJoinGroups switch { true => "on", false => "off", null => "unknown" };
+        string privacy = bot.CanReadAllGroupMessages switch { true => "off", false => "on", null => "unknown" };
+        Console.WriteLine($"Group joins {joins} | Group privacy {privacy}");
     }
 
     private static bool SaveSettings(LocalSettingsStore store)

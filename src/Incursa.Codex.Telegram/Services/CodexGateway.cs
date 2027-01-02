@@ -81,12 +81,38 @@ internal sealed class CodexGateway : ICodexGateway
         CodexThreadListQuery query,
         CancellationToken cancellationToken = default)
     {
+        // A single session should not pay for a full account listing. Newly
+        // created threads can lack a persisted rollout until the first turn.
+        if (query.OnlyThreadId is { } id && Guid.TryParseExact(id, "D", out _))
+        {
+            var owner = await _runtimeRegistry.GetBestForThreadAsync(id, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var snapshot = await owner.Client.ReadThreadAsync(id,
+                    new CodexThreadReadOptions { IncludeTurns = false }, cancellationToken).ConfigureAwait(false);
+                if (string.Equals(snapshot.Id, id, StringComparison.OrdinalIgnoreCase))
+                {
+                    var metadata = await _manifestStore.ReadAsync(id, cancellationToken).ConfigureAwait(false);
+                    return [CodexViewModelMapper.ToThreadListItemVm(snapshot, metadata)];
+                }
+            }
+            catch (Exception ex) when (ex is CodexCapabilityNotSupportedException
+                || ex is not OperationCanceledException && ex.Message.Contains("no rollout found for thread id", StringComparison.OrdinalIgnoreCase))
+            {
+                // Fall through to the compatibility path and tracked manifest.
+            }
+        }
         CodexRuntimeSlot runtime = await _runtimeRegistry.GetDefaultAsync(cancellationToken).ConfigureAwait(false);
 
         CodexThreadListResult result = await runtime.Client.ListThreadsAsync(CodexOptionMapper.BuildThreadListOptions(query), cancellationToken).ConfigureAwait(false);
         List<CodexThreadListItemVm> threads = new(result.Threads.Count);
         foreach (CodexThreadSummary summary in result.Threads)
         {
+            if (query.OnlyThreadId is not null && !string.Equals(query.OnlyThreadId, summary.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             CodexThreadManifestRecord? manifest = await _manifestStore.ReadAsync(summary.Id, cancellationToken).ConfigureAwait(false);
             threads.Add(CodexViewModelMapper.ToThreadListItemVm(summary, manifest));
         }

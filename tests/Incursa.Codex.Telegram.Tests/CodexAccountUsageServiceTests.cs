@@ -6,6 +6,26 @@ namespace Incursa.Codex.Telegram.Tests;
 public sealed class CodexAccountUsageServiceTests
 {
     [Fact]
+    public async Task CancelledControlDoesNotLoseTheSharedSample()
+    {
+        int requests = 0;
+        var source = new TaskCompletionSource<CodexAccountRateLimitsResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var usage = new CodexAccountUsageService(token =>
+        {
+            requests++;
+            return source.Task.WaitAsync(token);
+        });
+        using var cancel = new CancellationTokenSource();
+        var first = usage.GetUsageAsync(cancel.Token);
+        var second = usage.GetUsageAsync(default);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        source.SetResult(new CodexAccountRateLimitsResult { RateLimits = [new CodexRateLimitSnapshot { LimitId = "codex" }] });
+        Assert.Same(await second, await usage.GetUsageAsync(default));
+        Assert.Equal(1, requests);
+    }
+
+    [Fact]
     public void ToUsageVm_MapsMultiBucketSdkResult()
     {
         DateTimeOffset retrievedAtUtc = DateTimeOffset.Parse("2026-05-06T12:00:00Z");

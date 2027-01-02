@@ -2,182 +2,84 @@
 title: "BotFather Setup"
 ---
 
-# BotFather Setup
+# BotFather setup
 
-Use this guide when creating the Telegram bot account that Incursa Codex Telegram will run behind.
+Create the bot once in [@BotFather](https://t.me/BotFather). The local wizard can take care of the rest of the private setup, including the command picker, Menu button, public profile and group privacy.
 
-Telegram's official bot-management documentation is [Telegram Bot Features](https://core.telegram.org/bots/features). Telegram documents `/setdescription`, `/setabouttext`, `/setcommands`, `/setjoingroups`, and `/setprivacy` as BotFather management commands, and notes that privacy mode affects which group messages a bot receives.
+## Create and pair the bot
 
-## Recommended First-Release Posture
+1. Send `/newbot` to `@BotFather`. Pick a display name and a unique username ending in `bot`.
+2. Run the wizard on the bot host. Paste the token into the local token prompt or use `!env` to read `TELEGRAM_BOT_TOKEN` without saving it. Anyone with the token can control the bot. Keep it out of chats, screenshots and logs.
+3. Open the bot link shown in the terminal. Send the one-time pairing code in a private message and confirm the captured user locally.
+4. Check the target username, group settings and public text before choosing an option. Press Enter to leave Telegram settings unchanged.
 
-Use this posture unless you are intentionally demoing group or forum-topic behavior:
+| Wizard choice | What changes on Telegram |
+| --- | --- |
+| 1. Private setup | Replace default commands, enable the commands button, disable group joins and enable group privacy. Keep the name. Fill only missing description, About text and photo using the displayed copy and bundled logo. |
+| 2. Commands and Menu only | Replace default commands and enable the commands button. Keep the profile and group settings. |
+| 3. Customize | Update commands and the Menu button plus the public fields you select. Leave a field blank to keep it. Review the changes before confirming. Group settings stay as they are. |
 
-1. Private chats enabled.
-2. Group joins disabled.
-3. Privacy mode enabled.
-4. Commands configured for discoverability.
-5. No token, local path, or private project detail in public bot text.
+**Already using groups?** Choose 2 or 3. Private setup can stop ordinary group messages from reaching the bot. It doesn't remove existing groups or change the local allowlists. Existing Mini App buttons, language-specific commands and per-chat overrides stay in place with every choice.
 
-This keeps the first setup path narrow: one allowed Telegram user talking to one local Codex installation.
+## Retry or update the menu
 
-## Ownership And Manual Sync
+In the terminal, open **Telegram and admins** and choose **Telegram setup**. Each setting has its own result. The wizard checks current settings before applying changes and keeps working if a step fails. A retry of private setup skips fields that already match or have custom profile content. A custom photo selection explicitly replaces the current photo.
 
-The app owns command parsing, callback behavior, and the built-in `/help` response. Guided setup can apply the app-owned command list and Telegram menu button through the Bot API, one time; it does not run a background sync. BotFather is the manual owner for description, about text, group-join setting, privacy mode, and any command/profile operation that setup skips or cannot apply. Changes in `docs/` remain recommendations that an operator must review and apply where needed.
+From the operator's private chat, open `/home`, choose **Settings**, **Update bot menu**, then **Apply menu**. This updates only the default picker and Menu button for the bot. Use it when changing workspace mode or updating the list of shortcuts. It leaves the bot version, CLI, public profile and group settings alone. There's no background sync.
 
-After an explicit workspace-mode change, open the interactive menu's **Telegram and admins** section and choose **Reapply command menu and optional profile setup**. This reuses the same explicit confirmation and reports each Bot API operation separately; it does not run during ordinary startup.
+If the picker takes a while to refresh, type `/home` or `/help`. If Telegram rejects a change, check the reported setting and try again or use the manual commands below.
 
-After changing the command list, verify it in Telegram. If the picker has not refreshed, use `/help` and the exact forms in [command-reference.md](command-reference.md); a stale picker is a discoverability issue, not evidence that a command is unsupported.
+## Manual profile settings
 
-## Create The Bot
+For a custom display name use `/setname` in `@BotFather`. Use `/setdescription` for the introduction shown when someone opens the chat. For example, “Use /home to start a task, check progress or find help.”
 
-Open a Telegram chat with `@BotFather` and send:
-
-```text
-/newbot
-```
-
-Suggested display name:
-
-```text
-Incursa Codex
-```
-
-Suggested username pattern:
-
-```text
-<your-name-or-org>_codex_bot
-```
-
-The username must be unique and must end in `bot`.
-
-After BotFather returns the token, store it in the app setup menu, `appsettings.Local.json`, user secrets, or environment variables. Do not paste the token into public issues, screenshots, docs, commits, or demo videos.
-
-## Set Description
-
-The description appears when a user first opens the bot conversation.
-
-Send this to BotFather:
-
-```text
-/setdescription
-```
-
-Choose your bot, then paste:
-
-```text
-Talk to a local Codex CLI session from Telegram. This bot runs on the operator's machine, uses an explicit allowlist, and only works after local setup.
-```
-
-## Set About Text
-
-The about text is a shorter profile summary.
-
-Send this to BotFather:
-
-```text
-/setabouttext
-```
-
-Choose your bot, then paste:
-
-```text
-Private Telegram control surface for a local Codex CLI session.
-```
+Use `/setabouttext` for the shorter text shown on the profile and shared with a link to your bot. For example, “Private access to a local Codex session.” Keep workspace names, local paths and customer information out of public fields.
 
 ## Set Commands
 
-The command list appears in Telegram's command picker when users type `/`.
+Type `/` in your bot chat to see eight shortcuts. Each works without extra text. Start with `/home` for the main menu or `/status` for the current session. Use `/help` to find other commands.
 
-Send this to BotFather:
+If setup skipped the command list or Telegram rejected it, send `/setcommands` to `@BotFather`, select your bot and paste the list for your workspace mode.
 
-```text
-/setcommands
-```
-
-Choose your bot, then paste:
+### General purpose
 
 ```text
-help - Show supported commands
-home - Show the bot home and active session
-whoami - Show Telegram user, chat, and topic IDs
-trust - Trust the current group or forum chat
-doctor - Diagnose authorization, routing, project, session, and queue state
-projects - List known local projects
-project - Select, add, or show the current project
-new - Create and select a Codex session
-resume - Resume a Codex session
-sessions - List active and managed sessions
-use - Select an existing session
-send - Send text to the active session
-steer - Steer the active turn
-queue - View, edit, send, or delete queued prompts
-status - Show session status and compact usage
-stop - Stop the active or selected session
-topic - Manage forum-topic sessions
+home - Open the main menu
+status - Check session progress
+sessions - Switch sessions
+new - Start a new session
+projects - Choose a project
+queue - Review queued prompts
+usage - Check limits and resets
+help - Find more commands
 ```
 
-For a repository-mode bot, replace `projects` and `project` with:
+### Repository
 
 ```text
-repo - Show repository status and guidance
+home - Open the main menu
+status - Check session progress
+sessions - Switch sessions
+new - Start a new session
+repo - Check repository status
+queue - Review queued prompts
+usage - Check limits and resets
+help - Find more commands
 ```
 
-Advanced commands such as `/model`, `/thinking`, `/goal`, `/tail`, `/usage`,
-`/debug`, `/handoff`, `/outbound`, `/output`, `/task`, `/topics`, and `/restart` remain supported as slash
-commands even when they are omitted from the compact picker.
+The picker is shared across private and group chats. Use `/panel` in private for session controls. The designated operator can use `/runtime` in private to set up the CLI, sign in or check for upgrades. If the picker hasn't refreshed, you can still type commands from the [command reference](command-reference.md).
 
-`/output mode balanced` is the middle-ground presentation choice for concise
-milestones and sparse still-working pulses. It can be used directly even when
-the picker is stale; `TelegramOutput:TextFormat=SafeMarkdownV2` is an optional
-local setting for constrained formatting and does not change BotFather profile
-ownership.
+## Group joins and privacy
 
-Command behavior:
+Private setup uses [setMySettings](https://core.telegram.org/bots/api#setmysettings) to turn group joins off and privacy on. If that method is unavailable, select the bot in `@BotFather` and use `/setjoingroups` to disable group joins and `/setprivacy` to enable privacy.
 
-1. Keep the command descriptions short; Telegram rejects invalid command definitions.
-2. BotFather may take a few minutes to reflect command-list changes in every client.
-3. Telegram's command picker lists top-level commands only, so `/queue edit`, `/queue delete`, and `/queue send` stay under the `/queue` entry.
-4. `/kill`, `/rename`, and `/forget` are supported but intentionally omitted from the public command picker to keep the common menu simple. They remain documented in [command-reference.md](command-reference.md).
+For groups or forums, allow group joins in `@BotFather` and read [menus.md](menus.md) and [command-reference.md](command-reference.md). The bot still requires an allowlisted user and a trusted or allowlisted chat. Forum topics also require a forum-enabled supergroup and the relevant bot permissions.
 
-## Group Join Setting
+Test a command, mention or reply before changing privacy. With privacy enabled, ordinary group text may never reach the bot. Use `/send <text>` for an explicit request. See [Telegram's privacy guidance](https://core.telegram.org/bots/features#privacy-mode) before disabling privacy.
 
-For private-chat-only use, disable group joins:
+## Profile photo
 
-```text
-/setjoingroups
-```
-
-Choose your bot, then choose the option that prevents adding it to groups.
-
-If you want group or forum-topic support, enable group joins and read [menus.md](menus.md) and [command-reference.md](command-reference.md) before relying on it.
-
-The group setting only controls whether the bot may be added. It does not authorize messages. Runtime authorization still requires an allowlisted user and, for groups/forums, a trusted or config-allowlisted chat. Forum topics additionally require a forum-enabled supergroup and the relevant bot permissions.
-
-## Privacy Mode
-
-For private-chat-only use, privacy mode can stay enabled:
-
-```text
-/setprivacy
-```
-
-Choose your bot, then keep privacy enabled.
-
-If you want ordinary group text to route to Codex, privacy mode may need to be disabled. That is an advanced mode. With privacy enabled, Telegram generally limits group updates to commands, mentions, replies, inline messages, and service messages.
-
-When privacy mode is enabled, test the intended group workflow with a command, mention, or reply before concluding that the bot is offline. `/send <text>` is the explicit manual dispatch fallback.
-
-## Optional Profile Media
-
-The guided setup can optionally apply an operator-approved profile photo through `setMyProfilePhoto`. Published builds include the project-owned `Assets/codex-telegram-logo.png`; the wizard offers it when present. You can instead provide a custom image or skip the step. If the installed Telegram client cannot apply the photo, use `/setuserpic` below and upload that file manually.
-
-Use a neutral avatar if you are recording or sharing setup:
-
-```text
-/setuserpic
-```
-
-Avoid screenshots or profile images that contain local paths, tokens, private repositories, customer names, or private transcripts.
+Private setup uses an embedded JPEG copy of the project logo if the bot has no photo. Customize lets you choose that logo or a local JPEG file. Telegram's [static profile photo API](https://core.telegram.org/bots/api#inputprofilephotostatic) requires JPEG. If upload fails, use `/setuserpic` in `@BotFather`. Choose an image that contains no private information.
 
 ## Token Rotation
 

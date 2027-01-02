@@ -8,6 +8,22 @@ namespace Incursa.Codex.Telegram.Tests;
 public sealed class TelegramPlanInputCoordinatorTests
 {
     [Fact]
+    public void SecretQuestionsStayOutOfChat()
+    {
+        TelegramThreadFollowRegistry follows = new();
+        follows.FollowThread(new(1234, null), "thread");
+        TestTelegramBotMessageSender sender = new();
+        TelegramPlanInputCoordinator coordinator = new(follows, sender, new TestApplicationLifetime(), NullLogger<TelegramPlanInputCoordinator>.Instance);
+        coordinator.HandleApprovalRequest("item/tool/requestUserInput", new JsonObject
+        {
+            ["threadId"] = "thread",
+            ["turnId"] = "turn",
+            ["questions"] = new JsonArray { new JsonObject { ["id"] = "key", ["question"] = "Private input", ["isSecret"] = true } },
+        });
+        Assert.Empty(sender.Sent);
+    }
+
+    [Fact]
     public async Task HandleApprovalRequest_PublishesPlanQuestionAndReturnsTelegramAnswer()
     {
         TelegramThreadFollowRegistry followRegistry = new();
@@ -54,10 +70,14 @@ public sealed class TelegramPlanInputCoordinatorTests
         await WaitUntilAsync(() => sender.Sent.Count == 1);
         Assert.Contains("Plan mode: input needed", sender.Sent[0].Text);
         Assert.Contains("Should I include tests?", sender.Sent[0].Text);
+        Assert.Null(coordinator.Review(conversation, "other"));
+        Assert.Null(coordinator.Review(new(1234, 57), "thread-plan"));
+        Assert.Same(sender.Sent[0].Buttons, coordinator.Review(conversation, "thread-plan")?.Buttons);
         Assert.NotNull(sender.Sent[0].Buttons);
 
         Assert.True(await coordinator.TryAnswerPendingAsync(conversation, "Yes", CancellationToken.None));
         JsonObject response = Assert.IsType<JsonObject>(await responseTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Null(coordinator.Review(conversation, "thread-plan"));
         JsonObject answers = Assert.IsType<JsonObject>(response["answers"]);
         JsonObject answer = Assert.IsType<JsonObject>(answers["confirm_scope"]);
         JsonArray values = Assert.IsType<JsonArray>(answer["answers"]);

@@ -5,17 +5,13 @@ namespace Incursa.Codex.Telegram.Telegram;
 internal sealed record TelegramInputBundleCardContext(
     bool HasSteerableTurn,
     bool ShouldQueueForLater,
-    bool AllowAttachmentSteering);
+    bool AllowAttachmentSteering,
+    string? Notice = null);
 
-internal sealed record TelegramInputBundleAction(
-    string Label,
-    string CallbackPrefix,
-    bool Primary = false);
+internal sealed record TelegramInputBundleAction(string Label, string CallbackPrefix);
 
 internal sealed record TelegramInputBundleCardBehavior(
     string StatusText,
-    string PrimaryActionText,
-    string AutoDispatchActionText,
     string? AdvisoryText,
     IReadOnlyList<IReadOnlyList<TelegramInputBundleAction>> ActionRows)
 {
@@ -28,89 +24,46 @@ internal sealed record TelegramInputBundleCardBehavior(
 
         if (bundle.Status is not TelegramInputBundleStatus.Capturing)
         {
-            string statusText = FormatTerminalStatus(bundle.Status);
-            return new TelegramInputBundleCardBehavior(statusText, statusText, statusText, null, []);
+            return new(FormatTerminalStatus(bundle.Status), null, []);
         }
 
-        List<IReadOnlyList<TelegramInputBundleAction>> rows = [];
-        string? advisory = null;
-        string primaryAction;
-        string autoDispatchAction;
+        TelegramInputBundleAction cancel = new("Cancel", "bcancel");
+        if (!bundle.HasContent)
+        {
+            return new("Draft", "Add a message or file.", [[cancel]]);
+        }
 
+        TelegramInputBundleAction queue = new("Queue next", "bqueue");
+        IReadOnlyList<TelegramInputBundleAction> actions;
+        string? advisory = null;
         if (context.HasSteerableTurn)
         {
-            autoDispatchAction = "Queue next";
-            if (bundle.Intent is TelegramInputBundleIntent.QueueNext)
+            if (bundle.Attachments.Count > 0 && !context.AllowAttachmentSteering)
             {
-                List<TelegramInputBundleAction> firstRow =
-                [
-                    new("Queue next", "bqueue", Primary: true),
-                ];
-                if (bundle.Attachments.Count == 0 || context.AllowAttachmentSteering)
-                {
-                    firstRow.Add(new TelegramInputBundleAction("Steer current turn", "bsteer"));
-                }
-                else if (!string.IsNullOrWhiteSpace(bundle.CombinedText))
-                {
-                    firstRow.Add(new TelegramInputBundleAction("Text-only steer", "bsteertext"));
-                    advisory = "Attachment steering is not supported; queue the full bundle or steer text only.";
-                }
-
-                rows.Add(firstRow);
-                primaryAction = "Queue next";
+                actions = bundle.TextParts.Any(part => !string.IsNullOrWhiteSpace(part.PreviewText))
+                    ? [queue, new("Steer text", "bsteertext")]
+                    : [queue];
+                advisory = "Queue files for the next turn.";
             }
             else
             {
-                bool attachmentSteeringBlocked = bundle.Attachments.Count > 0 && !context.AllowAttachmentSteering;
-                if (attachmentSteeringBlocked)
-                {
-                    List<TelegramInputBundleAction> firstRow =
-                    [
-                        new("Queue next", "bqueue", Primary: true),
-                    ];
-                    if (!string.IsNullOrWhiteSpace(bundle.CombinedText))
-                    {
-                        firstRow.Add(new TelegramInputBundleAction("Text-only steer", "bsteertext"));
-                    }
-
-                    rows.Add(firstRow);
-                    primaryAction = "Queue next";
-                    advisory = "Attachment steering is not supported; queue the full bundle or steer text only.";
-                }
-                else
-                {
-                    rows.Add(
-                        [
-                            new TelegramInputBundleAction("Steer current turn", "bsteer", Primary: true),
-                            new TelegramInputBundleAction("Queue next", "bqueue"),
-                        ]);
-                    primaryAction = "Steer current turn";
-                }
+                TelegramInputBundleAction steer = new("Steer now", "bsteer");
+                actions = bundle.Intent is TelegramInputBundleIntent.QueueNext
+                    ? [queue, steer]
+                    : [steer, queue];
             }
         }
         else if (context.ShouldQueueForLater)
         {
-            rows.Add([new TelegramInputBundleAction("Queue next", "bqueue", Primary: true)]);
-            primaryAction = "Queue next";
-            autoDispatchAction = "Queue next";
-            advisory = "Codex or Telegram delivery is busy; this bundle will wait for the next turn.";
+            actions = [queue];
+            advisory = "Waiting for the previous reply.";
         }
         else
         {
-            rows.Add([new TelegramInputBundleAction("Send now", "bsend", Primary: true)]);
-            primaryAction = "Send now";
-            autoDispatchAction = "Send now";
+            actions = [new("Send now", "bsend")];
         }
 
-        rows.Add(
-            [
-                new TelegramInputBundleAction("Add more", "badd"),
-                new TelegramInputBundleAction("Clear", "bclear"),
-                new TelegramInputBundleAction("Cancel", "bcancel"),
-            ]);
-
-        string status = bundle.HasContent ? "Bundle ready" : "Capturing";
-        return new TelegramInputBundleCardBehavior(status, primaryAction, autoDispatchAction, advisory, rows);
+        return new("Draft", context.Notice ?? advisory, [actions, [new("Add more", "badd"), new("Clear", "bclear"), cancel]]);
     }
 
     public static string Revision(TelegramInputBundle bundle)
@@ -130,15 +83,14 @@ internal sealed record TelegramInputBundleCardBehavior(
     private static string FormatTerminalStatus(TelegramInputBundleStatus status)
         => status switch
         {
-            TelegramInputBundleStatus.Submitted => "Bundle submitted",
+            TelegramInputBundleStatus.Submitted => "Sending…",
             TelegramInputBundleStatus.Queued => "Queued for next turn",
-            TelegramInputBundleStatus.Steered => "Bundle steered",
+            TelegramInputBundleStatus.Steered => "Sent to this turn",
             TelegramInputBundleStatus.Sent => "Sent to Codex",
-            TelegramInputBundleStatus.Cancelled => "Bundle cancelled",
-            TelegramInputBundleStatus.Expired => "Bundle expired",
+            TelegramInputBundleStatus.Cancelled => "Draft cancelled",
+            TelegramInputBundleStatus.Expired => "Draft expired",
             _ => status.ToString(),
         };
-
 }
 
 internal sealed record TelegramInputBundleCallback(string BundleId, string? Revision);

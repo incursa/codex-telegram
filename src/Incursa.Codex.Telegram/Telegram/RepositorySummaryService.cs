@@ -63,7 +63,6 @@ internal sealed class RepositorySummaryService
     private static async Task<GitSnapshot> ReadGitSnapshotAsync(string root, CancellationToken cancellationToken)
     {
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(3));
 
         ProcessStartInfo startInfo = new()
         {
@@ -73,6 +72,7 @@ internal sealed class RepositorySummaryService
             RedirectStandardError = true,
             CreateNoWindow = true,
         };
+        startInfo.ArgumentList.Add("--no-optional-locks");
         startInfo.ArgumentList.Add("-C");
         startInfo.ArgumentList.Add(root);
         startInfo.ArgumentList.Add("status");
@@ -87,6 +87,21 @@ internal sealed class RepositorySummaryService
                 return new GitSnapshot("unknown", "git could not be started");
             }
 
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            using var registration = timeout.Token.Register(() =>
+            {
+                try
+                {
+                    if (!process.HasExited)
+                    {
+                        process.Kill();
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    // The process may have exited while cancellation was in flight.
+                }
+            });
             Task<string> outputTask = process.StandardOutput.ReadToEndAsync(timeout.Token);
             Task<string> errorTask = process.StandardError.ReadToEndAsync(timeout.Token);
             await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);

@@ -7,7 +7,7 @@ namespace Incursa.Codex.Telegram.Configuration;
 internal sealed record TelegramCommandDefinition(
     string Command,
     string Description,
-    bool IncludeInPicker = true,
+    bool IncludeInPicker = false,
     CodexTelegramMode? Mode = null);
 
 /// <summary>
@@ -18,40 +18,55 @@ internal static class TelegramCommandCatalog
 {
     private static readonly IReadOnlyList<TelegramCommandDefinition> Definitions =
     [
-        Definition("help", "Show supported commands"),
-        Definition("home", "Show the bot home and active session"),
-        Definition("whoami", "Show Telegram user, chat, and topic IDs"),
-        Definition("version", "Show the running app version", includeInPicker: false),
-        Definition("trust", "Trust the current group or forum chat"),
-        Definition("setup", "Configure private local bot settings"),
-        Definition("doctor", "Diagnose authorization, routing, project, session, and queue state"),
-        Definition("projects", "List known local projects", mode: CodexTelegramMode.GeneralPurpose),
-        Definition("project", "Select, add, or show the current project", mode: CodexTelegramMode.GeneralPurpose),
-        Definition("repo", "Show repository status and guidance", mode: CodexTelegramMode.Repository),
-        Definition("new", "Create and select a Codex session"),
-        Definition("task", "Create or inspect an isolated task workspace"),
-        Definition("pair", "Approve or revoke a read-only browser session"),
-        Definition("worker", "Inspect or drain this Codex worker"),
-        Definition("update", "Request or inspect a host update", includeInPicker: false),
-        Definition("resume", "Resume a Codex session"),
-        Definition("sessions", "List active and managed sessions"),
-        Definition("use", "Select an existing session"),
-        Definition("send", "Send text to the active session"),
-        Definition("steer", "Steer the active turn"),
-        Definition("queue", "View, edit, send, or delete queued prompts"),
-        Definition("status", "Show session status and compact usage"),
-        Definition("stop", "Stop the active or selected session"),
-        Definition("topic", "Manage forum-topic sessions"),
-        Definition("topics", "List topic and session bindings", includeInPicker: false),
-        Definition("model", "Show or change model settings", includeInPicker: false),
-        Definition("thinking", "Show or change thinking effort", includeInPicker: false),
-        Definition("goal", "Show or change the session goal", includeInPicker: false),
-        Definition("tail", "Show recent session output", includeInPicker: false),
-        Definition("handoff", "Emit a bounded task and review handoff"),
-        Definition("usage", "Show five-hour and weekly Codex usage", includeInPicker: false),
-        Definition("debug", "Toggle diagnostic message preambles", includeInPicker: false),
-        Definition("outbound", "Show outbound Telegram queue status", includeInPicker: false),
-        Definition("restart", "Show restart guidance", includeInPicker: false),
+        // Telegram shows these in order. Each works without arguments in private and trusted group chats.
+        new("home", "Open the main menu", IncludeInPicker: true),
+        new("status", "Check session progress", IncludeInPicker: true),
+        new("sessions", "Switch sessions", IncludeInPicker: true),
+        new("new", "Start a new session", IncludeInPicker: true),
+        new("projects", "Choose a project", IncludeInPicker: true, Mode: CodexTelegramMode.GeneralPurpose),
+        new("repo", "Check repository status", IncludeInPicker: true, Mode: CodexTelegramMode.Repository),
+        new("queue", "Review queued prompts", IncludeInPicker: true),
+        new("usage", "Check limits and resets", IncludeInPicker: true),
+        new("help", "Find more commands", IncludeInPicker: true),
+
+        new("panel", "Open private session controls"),
+        new("live", "Bring the current progress card here"),
+        new("project", "Select or add a project", Mode: CodexTelegramMode.GeneralPurpose),
+        new("use", "Select a session by ID"),
+        new("resume", "Resume a session by ID"),
+        new("send", "Send a prompt now"),
+        new("plan", "Ask for a plan"),
+        new("answer", "Answer a planning question"),
+        new("steer", "Guide work in progress"),
+        new("model", "Choose a model"),
+        new("thinking", "Change thinking effort"),
+        new("goal", "Manage the session goal"),
+        new("output", "Choose which updates to see"),
+        new("tail", "Read recent messages"),
+        new("turn", "Review progress or the final reply"),
+        new("stop", "Stop a session and clear its queue"),
+        new("kill", "Force a session to stop"),
+        new("rename", "Rename a session"),
+        new("forget", "Hide a stopped session"),
+        new("task", "Manage an isolated task workspace"),
+        new("recipe", "Browse task recipes"),
+        new("handoff", "Summarize a task for review"),
+        new("topic", "Manage forum sessions"),
+        new("topics", "List topics and their sessions"),
+        new("whoami", "Show your user, chat and topic IDs"),
+        new("trust", "Allow this group or forum"),
+        new("setup", "Set up voice transcription privately"),
+        new("pair", "Manage read-only browser access"),
+        new("runtime", "Set up, sign in or update the CLI privately"),
+        new("workers", "Manage machines privately"),
+        new("worker", "Inspect or manage this machine"),
+        new("version", "Check the bot version"),
+        new("update", "Manage bot updates"),
+        new("restart", "See how to restart the bot"),
+        new("doctor", "Check access and session setup"),
+        new("debug", "Toggle diagnostic details"),
+        new("trace", "Inspect message delivery"),
+        new("outbound", "Check pending Telegram messages"),
     ];
 
     /// <summary>Gets the canonical definitions, including advanced slash commands.</summary>
@@ -74,11 +89,4 @@ internal static class TelegramCommandCatalog
 
     /// <summary>Alias retained for setup callers that prefer a catalog verb.</summary>
     internal static IReadOnlyList<BotCommand> GetCommands() => CreateDefaultCommands();
-
-    private static TelegramCommandDefinition Definition(
-        string command,
-        string description,
-        bool includeInPicker = true,
-        CodexTelegramMode? mode = null)
-        => new(command, description, includeInPicker, mode);
 }

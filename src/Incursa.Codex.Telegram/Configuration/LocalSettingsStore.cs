@@ -97,7 +97,8 @@ internal sealed class LocalSettingsStore
     public LocalSettingsSnapshot GetSnapshot()
         => new(
             GetBool("TelegramBot", "Enabled") ?? false,
-            !string.IsNullOrWhiteSpace(GetString("TelegramBot", "Token")),
+            !string.IsNullOrWhiteSpace(GetString("TelegramBot", "Token"))
+                || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TELEGRAM_BOT_TOKEN")),
             GetInt64Array("TelegramBot", "AllowedUserIds"),
             GetInt64Array("TelegramBot", "AllowedChatIds"),
             !string.IsNullOrWhiteSpace(GetString("OpenAI", "ApiKey")),

@@ -91,6 +91,29 @@ public sealed class TelegramInputBundleStoreTests
     }
 
     [Fact]
+    public async Task AppendAsync_PersistsOnlyTheReplyBoundaryAlongsideTheRuntimePrompt()
+    {
+        using TemporaryDirectory temp = TemporaryDirectory.Create();
+        ManualTimeProvider clock = new(DateTimeOffset.UnixEpoch);
+        TelegramInputBundleStore store = CreateStore(temp.Path, clock);
+        TelegramConversationScope conversation = new(1234, 55);
+        const string context = "Telegram reply context:\n> previous message\n\nOperator reply:\n";
+        const string text = "Run the tests";
+
+        TelegramInputBundle draft = await store.AppendAsync(
+            new TelegramInputBundleAppendRequest(
+                conversation, 42, "thread-1", "Demo", TelegramInputBundleIntent.SendNow,
+                context + text, "text", null, 5, "trace-1", PreviewStart: context.Length),
+            CancellationToken.None);
+        TelegramInputBundle? restored = await CreateStore(temp.Path, clock).TryGetBundleAsync(
+            draft.Id, 42, conversation, CancellationToken.None);
+
+        Assert.NotNull(restored);
+        Assert.Equal(text, Assert.Single(restored.TextParts).PreviewText);
+        Assert.Equal(context + text, restored.CombinedText);
+    }
+
+    [Fact]
     public async Task TryUpdateAndCompleteRequireOwner()
     {
         using TemporaryDirectory temp = TemporaryDirectory.Create();
@@ -168,15 +191,22 @@ public sealed class TelegramInputBundleStoreTests
         TelegramInputBundleStore store = CreateStore(temp.Path, clock);
         TelegramInputBundle bundle = await store.CreateAsync(new TelegramConversationScope(1234, null), 42, CancellationToken.None);
 
+        Assert.Null(await store.TrySubmitBundleAsync(bundle.Id, 42, bundle.ConversationScope, TelegramInputBundleIntent.SendNow,
+            CancellationToken.None, expectedRevision: bundle.UpdatedAt.AddTicks(-1)));
         TelegramInputBundle? submitted = await store.TrySubmitBundleAsync(
             bundle.Id,
             42,
+            bundle.ConversationScope,
             TelegramInputBundleIntent.SendNow,
-            CancellationToken.None);
+            CancellationToken.None,
+            expectedRevision: bundle.UpdatedAt);
 
         Assert.NotNull(submitted);
         Assert.Equal(TelegramInputBundleStatus.Submitted, submitted.Status);
+        var replacement = await store.TrySetStatusCardMessageIdAsync(bundle.Id, 42, bundle.ConversationScope, 91, default);
+        Assert.Equal(91, replacement?.StatusCardMessageId);
         Assert.Equal(TelegramInputBundleIntent.SendNow, submitted.Intent);
+        Assert.Null(await store.TryCancelAsync(bundle.Id, 42, bundle.ConversationScope, CancellationToken.None));
         Assert.Null(await store.TrySubmitBundleAsync(bundle.Id, 42, TelegramInputBundleIntent.QueueNext, CancellationToken.None));
         Assert.Null(await store.TrySetIntentAsync(bundle.Id, 42, TelegramInputBundleIntent.QueueNext, CancellationToken.None));
 

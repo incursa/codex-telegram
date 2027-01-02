@@ -17,6 +17,7 @@ internal sealed class TelegramQueuedPromptProcessor : ITelegramQueuedPromptProce
     private readonly ICodexTurnExecutionCoordinator _turnCoordinator;
     private readonly ITelegramThreadFollowRegistry _followRegistry;
     private readonly ITelegramTypingIndicatorRegistry _typingIndicatorRegistry;
+    private readonly ITelegramTurnReactionRegistry? _reactionRegistry;
     private readonly IOutboundTelegramQueue _outboundQueue;
     private readonly ITelegramBotMessageSender _sender;
     private readonly ITelegramDebugTraceStore _traceStore;
@@ -37,8 +38,10 @@ internal sealed class TelegramQueuedPromptProcessor : ITelegramQueuedPromptProce
         ILogger<TelegramQueuedPromptProcessor> logger,
         ICodexSupervisionLedger? supervisionLedger = null,
         ICodexWorkerRegistry? workerRegistry = null,
-        CodexRemoteSessionRelay? remoteSessionRelay = null)
+        CodexRemoteSessionRelay? remoteSessionRelay = null,
+        ITelegramTurnReactionRegistry? reactionRegistry = null)
     {
+        _reactionRegistry = reactionRegistry;
         _stateStore = stateStore;
         _sessionManager = sessionManager;
         _turnCoordinator = turnCoordinator;
@@ -56,36 +59,52 @@ internal sealed class TelegramQueuedPromptProcessor : ITelegramQueuedPromptProce
     public async Task<bool> ProcessNextAsync(CancellationToken cancellationToken)
     {
         TelegramOutboundQueueStatus outboundStatus = await _outboundQueue.GetStatusAsync(cancellationToken).ConfigureAwait(false);
-        TelegramQueuedPrompt? prompt = await _stateStore.DequeueNextQueuedPromptAsync(
-            _turnCoordinator.GetActiveThreadIds(),
-            GetPendingOutboundConversations(outboundStatus),
-            cancellationToken).ConfigureAwait(false);
-        if (prompt is null)
+        IReadOnlyList<TelegramQueuedPrompt> queue = await _stateStore.ListQueuedPromptsAsync(null, null, cancellationToken);
+        HashSet<string> blocked = new(_turnCoordinator.GetActiveThreadIds(), StringComparer.OrdinalIgnoreCase);
+        blocked.UnionWith(queue.Where(item => item.DispatchId != null).Select(item => item.SessionId));
+        var pending = GetPendingOutboundConversations(outboundStatus);
+        TelegramQueuedPrompt? next = queue.FirstOrDefault(item => !item.Paused && !blocked.Contains(item.SessionId) && !pending.Contains(item.ConversationScope));
+        if (next is null || await _stateStore.ClaimPromptAsync(next.Id, next.UserId, next.ConversationScope, cancellationToken) is not { } prompt)
         {
             return false;
         }
 
-        CodexSupervisionTaskSnapshot? supervisionTask = await _supervisionLedger
-            .GetTaskForSessionAsync(prompt.UserId, prompt.SessionId, cancellationToken)
-            .ConfigureAwait(false);
+        DispatchOutcome outcome = DispatchOutcome.NotSent;
+        try
+        {
+            return await DispatchAsync(prompt, outboundStatus, value => outcome = value, cancellationToken);
+        }
+        finally
+        {
+            await _stateStore.FinishPromptAsync(prompt, outcome);
+        }
+    }
+
+    private async Task<bool> DispatchAsync(TelegramQueuedPrompt prompt, TelegramOutboundQueueStatus outboundStatus,
+        Action<DispatchOutcome> mark, CancellationToken cancellationToken)
+    {
+        var supervisionTask = await _supervisionLedger
+                .GetTaskForSessionAsync(prompt.UserId, prompt.SessionId, cancellationToken)
+                .ConfigureAwait(false);
         bool isRemote = await IsRemoteTaskAsync(supervisionTask, cancellationToken).ConfigureAwait(false);
         CodexSessionSummary? session = isRemote
-            ? new CodexSessionSummary(
-                prompt.SessionId,
-                prompt.SessionName,
-                CodexSessionStatus.Exited,
-                null,
-                prompt.EnqueuedAt,
-                prompt.EnqueuedAt,
-                null,
-                null,
-                null,
-                IsRemote: true)
-            : await _sessionManager.GetSessionAsync(prompt.SessionId, cancellationToken).ConfigureAwait(false);
+                ? new CodexSessionSummary(
+                    prompt.SessionId,
+                    prompt.SessionName,
+                    CodexSessionStatus.Exited,
+                    null,
+                    prompt.EnqueuedAt,
+                    prompt.EnqueuedAt,
+                    null,
+                    null,
+                    null,
+                    IsRemote: true)
+                : await _sessionManager.GetSessionAsync(prompt.SessionId, cancellationToken).ConfigureAwait(false);
         if (session is null)
         {
             await SetSupervisionStateAsync(prompt.RunId, CodexSupervisionRunState.Failed, prompt.SessionId, null, "session_missing", cancellationToken).ConfigureAwait(false);
             await RecordQueuedPromptFailureAsync(prompt, "session_missing", "The target session is no longer available.", cancellationToken).ConfigureAwait(false);
+            mark(DispatchOutcome.Accepted);
             TryDeleteAttachments(prompt.Attachments);
             await _sender.SendTextMessageAsync(
                 prompt.ConversationScope,
@@ -101,6 +120,7 @@ internal sealed class TelegramQueuedPromptProcessor : ITelegramQueuedPromptProce
         {
             await SetSupervisionStateAsync(prompt.RunId, CodexSupervisionRunState.Failed, prompt.SessionId, null, "session_changed", cancellationToken).ConfigureAwait(false);
             await RecordQueuedPromptFailureAsync(prompt, "session_changed", "The conversation now points at another session.", cancellationToken).ConfigureAwait(false);
+            mark(DispatchOutcome.Accepted);
             TryDeleteAttachments(prompt.Attachments);
             await _sender.SendTextMessageAsync(
                 prompt.ConversationScope,
@@ -117,7 +137,7 @@ internal sealed class TelegramQueuedPromptProcessor : ITelegramQueuedPromptProce
                 || IsLive(session)
                 || HasPendingOutboundForConversation(outboundStatus, prompt.ConversationScope))
             {
-                await _stateStore.EnqueueQueuedPromptAsync(prompt, cancellationToken).ConfigureAwait(false);
+                mark(DispatchOutcome.NotSent);
                 return false;
             }
 
@@ -127,6 +147,7 @@ internal sealed class TelegramQueuedPromptProcessor : ITelegramQueuedPromptProce
                 string error = $"Queued attachment is no longer available: {missingAttachment}";
                 await SetSupervisionStateAsync(prompt.RunId, CodexSupervisionRunState.Failed, prompt.SessionId, null, "attachment_missing", cancellationToken).ConfigureAwait(false);
                 await RecordQueuedPromptFailureAsync(prompt, "attachment_missing", error, cancellationToken).ConfigureAwait(false);
+                mark(DispatchOutcome.Accepted);
                 TryDeleteAttachments(prompt.Attachments);
                 await _sender.SendTextMessageAsync(
                     prompt.ConversationScope,
@@ -164,6 +185,7 @@ internal sealed class TelegramQueuedPromptProcessor : ITelegramQueuedPromptProce
                     Metadata: BuildQueuedPromptTraceMetadata(prompt.Attachments),
                     TextBody: prompt.Text),
                 cancellationToken).ConfigureAwait(false);
+            mark(DispatchOutcome.Unknown);
             CodexThreadExecutionVm execution;
             if (isRemote)
             {
@@ -195,8 +217,13 @@ internal sealed class TelegramQueuedPromptProcessor : ITelegramQueuedPromptProce
                         ? await _sessionManager.SendPlanAsync(prompt.SessionId, prompt.Text, cancellationToken).ConfigureAwait(false)
                         : await _sessionManager.SendAsync(prompt.SessionId, prompt.Text, cancellationToken).ConfigureAwait(false);
             }
+            mark(DispatchOutcome.Accepted);
             await SetSupervisionStateAsync(prompt.RunId, CodexSupervisionRunState.Running, execution.ThreadId, execution.TurnId, null, cancellationToken).ConfigureAwait(false);
             _followRegistry.FollowThread(prompt.ConversationScope, execution.ThreadId);
+            if (prompt.SourceMessageId is > 0)
+            {
+                _reactionRegistry?.Register(execution.ThreadId, execution.TurnId, prompt.ConversationScope, prompt.SourceMessageId.Value);
+            }
             await _traceStore.BindTurnAsync(
                 traceId,
                 execution.ThreadId,
@@ -207,7 +234,7 @@ internal sealed class TelegramQueuedPromptProcessor : ITelegramQueuedPromptProce
         }
         catch (InvalidOperationException exception) when (exception.Message.Contains("already active", StringComparison.OrdinalIgnoreCase))
         {
-            await _stateStore.EnqueueQueuedPromptAsync(prompt, cancellationToken).ConfigureAwait(false);
+            mark(DispatchOutcome.NotSent);
             _logger.LogDebug("Queued prompt {PromptId} for session {SessionId} was requeued because another turn started first.", prompt.Id, prompt.SessionId);
             await _sender.SendTextMessageAsync(
                 prompt.ConversationScope,
@@ -222,10 +249,9 @@ internal sealed class TelegramQueuedPromptProcessor : ITelegramQueuedPromptProce
             await SetSupervisionStateAsync(prompt.RunId, CodexSupervisionRunState.Unknown, prompt.SessionId, null, "external_outcome_unknown", CancellationToken.None).ConfigureAwait(false);
             _logger.LogError(exception, "Queued prompt {PromptId} for session {SessionId} failed to start.", prompt.Id, prompt.SessionId);
             await RecordQueuedPromptFailureAsync(prompt, "send_failed", exception.Message, cancellationToken).ConfigureAwait(false);
-            TryDeleteAttachments(prompt.Attachments);
             await _sender.SendTextMessageAsync(
                 prompt.ConversationScope,
-                $"Queued message for {session.Name} failed to start: {exception.Message}",
+                $"Queued message for {session.Name} failed to start or confirm. Check /tail, then /queue before retrying.",
                 null,
                 cancellationToken,
                 CreateDebugContext("queued-worker", prompt.SessionId, kind: "failed")).ConfigureAwait(false);
